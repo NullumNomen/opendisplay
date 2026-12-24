@@ -928,15 +928,13 @@ final class SenderController: ObservableObject {
             transport = .tcp(.hostPort(host: NWEndpoint.Host(receiver.ip), port: port))
         }
 
-        // Best can ask for 60 Mbps, more than a trip over the internet can be
-        // expected to carry.
-        var quality = quality
-        if case .tailnet = target, quality == .best { quality = .balanced }
+        var awayFromHere = false
+        if case .tailnet = target { awayFromHere = true }
         let name = label(for: target)
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
-                               awaitingWake: awaitingWake)
+                               awaitingWake: awaitingWake, followsLinkSpeed: awayFromHere)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -1348,7 +1346,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                     if controller.openToConnect {
                         Toggle("Also find them over Tailscale", isOn: $controller.findOverTailscale)
-                        Text("For devices away from this network. Needs Tailscale running on both. Best quality is lowered to Balanced there.")
+                        Text("For devices away from this network. Needs Tailscale running on both. The bitrate follows the speed of the connection.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

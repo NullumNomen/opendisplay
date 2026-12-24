@@ -164,6 +164,7 @@ targets:
       - Mac/OriginRestore.swift
       - Mac/OpenToConnect.swift
       - Mac/Tailnet.swift
+      - Mac/LinkRate.swift
       - Mac/StreamConfiguration.swift
       - Mac/VirtualCanvasSizing.swift
       - Mac/PhoneInfo.swift

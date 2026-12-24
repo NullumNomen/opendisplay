@@ -401,10 +401,21 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     #endif
     /// Bitrate the encoder was configured with; refinement restores it.
     private var baseBitrate = 0
+    /// The path leaves the local network: adapt the bitrate, see LinkRate.
+    private let followsLinkSpeed: Bool
+    private var linkRate: LinkRate?          // under linkRateLock: the encoder is set up off `queue`
+    private let linkRateLock = NSLock()
+    // The rest only on `queue`.
+    private var linkReport: NWConnection.PendingDataTransferReport?
+    private var linkSentBytes = 0
+    private var linkWorstWait: TimeInterval = 0
+    private var linkSends: [Date] = []       // frames not yet taken by the stack
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
-         identityOffset: UInt32 = 0, awaitingWake: Bool = false) {
+         identityOffset: UInt32 = 0, awaitingWake: Bool = false,
+         followsLinkSpeed: Bool = false) {
+        self.followsLinkSpeed = followsLinkSpeed
         self.transport = transport
         self.endpointName = name
         self.mode = mode
@@ -423,6 +434,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if !monitorsStarted {
             monitorsStarted = true
             schedulePing()
+            if followsLinkSpeed { scheduleLinkCheck() }
             scheduleWatchdog()
         }
 
@@ -1779,6 +1791,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             sendStreamConfiguration(selected, on: conn)
         }
         connectionReady = true
+        linkReport = nil
+        linkSends = []
+        linkSentBytes = 0
+        linkWorstWait = 0
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
         cancelDropReplayTimer()
@@ -2259,6 +2275,45 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.sendJSONFrame("{\"type\":\"ping\",\"drops\":\(self.dropsTotal),\"encDrops\":\(self.dropsEncTotal),\"netDrops\":\(self.dropsNetTotal),\"pending\":\(self.pendingSends),\"inp50\":\(inp50),\"inp95\":\(inp95),\"capFps\":\(capFps)}")
             }
             self.schedulePing()
+        }
+    }
+
+    /// Once a second: how did the link cope, and what may the encoder spend?
+    private func scheduleLinkCheck() {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.checkLink()
+            self.scheduleLinkCheck()
+        }
+    }
+
+    private func checkLink() {
+        let report = linkReport
+        linkReport = nil
+        guard connectionReady, let conn = connection else { return }
+        linkReport = conn.startDataTransferReport()
+        // A frame still waiting counts with the time it has waited so far.
+        let wait = max(linkWorstWait, linkSends.first.map { Date().timeIntervalSince($0) } ?? 0)
+        let sentBits = Double(linkSentBytes) * 8
+        linkSentBytes = 0
+        linkWorstWait = 0
+        guard let report else { return }
+        report.collect(queue: queue) { [weak self] result in
+            guard let self, self.connection === conn else { return }
+            let path = result.aggregatePathReport
+            let second = LinkRate.Second(
+                sentBits: sentBits, worstSendWait: wait,
+                smoothedRTT: path.transportSmoothedRTT > 0 ? path.transportSmoothedRTT : nil,
+                minimumRTT: path.transportMinimumRTT > 0 ? path.transportMinimumRTT : nil)
+            self.linkRateLock.lock()
+            let changed = self.linkRate?.observe(second) == true ? self.linkRate?.bitrate : nil
+            self.linkRateLock.unlock()
+            guard let bitrate = changed else { return }
+            Log.info(String(format: "link: %.1f -> %.1f Mbps (sent %.1f, waited %.0f ms, rtt %.0f ms)",
+                            Double(self.baseBitrate) / 1e6, Double(bitrate) / 1e6, sentBits / 1e6,
+                            wait * 1000, path.transportSmoothedRTT * 1000))
+            self.baseBitrate = bitrate
+            self.encoder?.setBitrate(bitrate)
         }
     }
 
@@ -2809,7 +2864,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         #endif
         // Low-latency rate control, with a fallback for Macs that have none:
         // see `VideoEncoder.specifications`. (`-lowlatency YES|NO` for A/B.)
-        let speedFirst = Self.prefersEncoderSpeed(configuration, quality: quality)
+        // Away from the local network low-latency control is the better one:
+        // it sticks to the bitrate it is told, and at 15 Mbps scrolling and
+        // settled text come out at 37.6 / 48.0 dB instead of 33.8 / 38.2. The
+        // price is 30 fps at full resolution.
+        let speedFirst = !followsLinkSpeed && Self.prefersEncoderSpeed(configuration, quality: quality)
         let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
             ? !speedFirst : UserDefaults.standard.bool(forKey: "lowlatency")
         let configuredBitrate = speedFirst && !lowLatency
@@ -2817,10 +2876,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
-        let bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuredBitrate
+        var bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuredBitrate
         #else
-        let bitrate = configuredBitrate
+        var bitrate = configuredBitrate
         #endif
+        if followsLinkSpeed {
+            // A rebuilt stream keeps what was learned about the link.
+            linkRateLock.lock()
+            if linkRate?.ceiling != bitrate { linkRate = LinkRate(ceiling: bitrate) }
+            bitrate = linkRate?.bitrate ?? bitrate
+            linkRateLock.unlock()
+        }
         let created: VideoEncoder
         do {
             created = try VideoEncoder(
@@ -3264,9 +3330,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         var frame = Data(bytes: &header, count: 4)
         frame.append(payload)
         pendingSends += 1
+        let generation = connectionGeneration
+        if followsLinkSpeed { linkSends.append(Date()) }
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.pendingSends -= 1
+            if self.followsLinkSpeed, generation == self.connectionGeneration, !self.linkSends.isEmpty {
+                self.linkWorstWait = max(self.linkWorstWait, Date().timeIntervalSince(self.linkSends.removeFirst()))
+                self.linkSentBytes += frame.count
+            }
             if let error {
                 Log.info("send error: \(error)")
                 return
