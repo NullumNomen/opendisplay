@@ -54,3 +54,31 @@ struct OpenToConnectPolicy {
         }
     }
 }
+
+/// Which receivers are open on the tailnet, from repeated looks. Nothing
+/// announces a change there and a probe can get lost on a mobile network, so
+/// both appearing and leaving take two looks in a row. The second look also
+/// gives a device that is on this network the time to announce itself.
+struct TailnetSightings {
+    private var hits: [String: Int] = [:]
+    private var misses: [String: Int] = [:]
+
+    /// Receivers seen and not yet known to be gone.
+    var present: Set<String> { Set(hits.keys) }
+
+    mutating func looked(found: Set<String>) {
+        for id in found {
+            hits[id, default: 0] += 1
+            misses[id] = nil
+        }
+        for id in present.subtracting(found) {
+            misses[id, default: 0] += 1
+            if misses[id, default: 0] >= 2 {
+                hits[id] = nil
+                misses[id] = nil
+            }
+        }
+    }
+
+    func confirmed(_ id: String) -> Bool { hits[id, default: 0] >= 2 }
+}

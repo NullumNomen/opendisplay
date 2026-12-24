@@ -97,6 +97,7 @@ enum MainWindow {
 enum ConnectionTarget: Hashable {
     case usb(udid: String?)           // wired via built-in usbmuxd; nil = first device
     case wifi(NWBrowser.Result)       // discovered via Bonjour
+    case tailnet(Tailnet.Receiver)    // found by asking the tailnet's peers
 
     /// Stable identity for sessions and persistence — survives Bonjour
     /// re-discovery (fresh NWBrowser.Result) and USB replugs (new DeviceID).
@@ -106,6 +107,7 @@ enum ConnectionTarget: Hashable {
         case .wifi(let result):
             if case .service(let name, _, _, _) = result.endpoint { return "wifi:\(name)" }
             return "wifi:unknown"
+        case .tailnet(let receiver): return "tailnet:\(receiver.installID)"
         }
     }
 }
@@ -154,7 +156,15 @@ final class DeviceSession: ObservableObject, Identifiable {
     // rather than WiFi — reported by the sender once connected.
     @Published var wired = false
 
-    var transportLabel: String { onUSB ? "USB" : wired ? "Cable" : "WiFi" }
+    /// The sender has a live connection right now (not dialing or asleep).
+    var connected = false
+
+    var overTailnet: Bool {
+        if case .tailnet = target { return !onUSB }
+        return false
+    }
+
+    var transportLabel: String { onUSB ? "USB" : overTailnet ? "Tailscale" : wired ? "Cable" : "WiFi" }
 
     // The Display size control (extend only): the choice for this device
     // and what each choice gives on it, from the latest hello.
@@ -279,6 +289,16 @@ final class SenderController: ObservableObject {
     }
     private var openToConnectPolicy = OpenToConnectPolicy()
     private var openToConnectSettle: Task<Void, Never>?
+    // The same over Tailscale, for a device away from this network. Bonjour
+    // does not announce it there, so the tailnet is asked every few seconds
+    // while no device is connected.
+    @Published var findOverTailscale = UserDefaults.standard.object(forKey: "findOverTailscale") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(findOverTailscale, forKey: "findOverTailscale") }
+    }
+    @Published private(set) var tailnetReceivers: [Tailnet.Receiver] = []
+    private var tailnetSightings = TailnetSightings()
+    private var lastConnected = Date()   // or launched
+    private var tailnetAddresses: [String: String] = [:]   // address: install id
     private var knownInstallIDs = Set(UserDefaults.standard.stringArray(forKey: "knownInstallIDs") ?? []) {
         didSet { UserDefaults.standard.set(Array(knownInstallIDs), forKey: "knownInstallIDs") }
     }
@@ -338,6 +358,10 @@ final class SenderController: ObservableObject {
             self.wifiAutoConnectArmed = true
             self.autoConnect()
             self.connectOpened()
+            while !Task.isCancelled {
+                await self.searchTailnet()
+                try? await Task.sleep(for: self.tailnetSearchInterval)
+            }
         }
     }
 
@@ -396,9 +420,13 @@ final class SenderController: ObservableObject {
 
     private func receiversChanged() {
         discovered = standardResults + hostedResults
+        #if DEBUG
+        // -ignoreLAN YES: act as if every device were away, to try Tailscale at home.
+        if UserDefaults.standard.bool(forKey: "ignoreLAN") { discovered = [] }
+        #endif
         logDiscoveredReceivers()
         endSessionsWhoseServiceVanished()
-        openToConnectPolicy.receiversVisible(Set(discovered.compactMap(txtID(of:))))
+        updateVisibleReceivers()
         autoConnect()
         connectNewlyCabled()
         connectOpened()
@@ -484,6 +512,9 @@ final class SenderController: ObservableObject {
     private func activeSession(coveringUSB device: UsbmuxDevice) -> DeviceSession? {
         if let direct = session(for: "usb:\(device.udid)"), !direct.failed { return direct }
         return sessions.first { s in
+            if case .tailnet(let receiver) = s.target, !s.failed {
+                return installIDByUDID[device.udid] == receiver.installID
+            }
             guard !s.failed, case .wifi(let result) = s.target else { return false }
             if let id = installIDByUDID[device.udid],
                s.deviceID == id || txtID(of: result) == id { return true }
@@ -499,6 +530,9 @@ final class SenderController: ObservableObject {
             return direct
         }
         return sessions.first { s in
+            if case .tailnet(let receiver) = s.target, !s.failed {
+                return txtID(of: result) == receiver.installID
+            }
             guard !s.failed, case .usb(let udid) = s.target else { return false }
             if let id = txtID(of: result), s.deviceID == id { return true }
             if let udid, let device = usbDevices.first(where: { $0.udid == udid }),
@@ -597,12 +631,61 @@ final class SenderController: ObservableObject {
         for result in discovered {
             guard let id = txtID(of: result),
                   openToConnectPolicy.shouldConnect(id, known: knownInstallIDs),
-                  activeSession(coveringWiFi: result) == nil,
-                  !sessions.contains(where: { !$0.failed && $0.deviceID == id }),
+                  // A tailnet session still dialing gives way to the direct path.
+                  !sessions.contains(where: { !$0.failed && $0.deviceID == id
+                      && ($0.connected || !$0.overTailnet) }),
                   // A plugged-in device belongs to the cable and its opt-out.
                   !usbDevices.contains(where: { sameDevice(result, $0) }) else { continue }
+            for stale in sessions where stale.deviceID == id && stale.overTailnet { end(stale) }
+            guard activeSession(coveringWiFi: result) == nil else { continue }
             Log.info("\(serviceName(of: result) ?? "receiver") opened the app — connecting")
             connect(to: .wifi(result))
+        }
+    }
+
+    private func updateVisibleReceivers() {
+        openToConnectPolicy.receiversVisible(
+            Set(discovered.compactMap(txtID(of:))).union(tailnetSightings.present))
+    }
+
+    /// Quick right after a device was in use, then slower: a probe is traffic
+    /// to a device that is most likely asleep.
+    private var tailnetSearchInterval: Duration {
+        let seenOnce = tailnetReceivers.contains { !tailnetSightings.confirmed($0.installID) }
+        return .seconds(seenOnce || Date().timeIntervalSince(lastConnected) < 120 ? 2 : 12)
+    }
+
+    /// One look at the tailnet, connecting a known receiver whose app is open
+    /// there and not on this network.
+    private func searchTailnet() async {
+        if sessions.contains(where: \.connected) { lastConnected = Date() }
+        guard openToConnect, findOverTailscale, autoConnectEnabled,
+              !sessions.contains(where: \.connected) else { return }
+        // A receiver on this network is reached directly. Not probing it also
+        // keeps the app on it from seeing short-lived connections.
+        let onLAN = Set(discovered.compactMap(txtID(of:)))
+        let skipping = Set(tailnetAddresses.filter { onLAN.contains($0.value) }.keys)
+        let found = await Tailnet.receivers(skipping: skipping).filter { knownInstallIDs.contains($0.installID) }
+        for receiver in found { tailnetAddresses[receiver.ip] = receiver.installID }
+        // Things may have changed while the probes were out.
+        guard openToConnect, findOverTailscale, !sessions.contains(where: \.connected) else { return }
+        tailnetSightings.looked(found: Set(found.map(\.installID)))
+        if found != tailnetReceivers { tailnetReceivers = found }
+        updateVisibleReceivers()
+        for receiver in found where tailnetSightings.confirmed(receiver.installID) {
+            let id = receiver.installID
+            guard openToConnectPolicy.shouldConnect(id, known: knownInstallIDs),
+                  !discovered.contains(where: { txtID(of: $0) == id }),
+                  !usbDevices.contains(where: { installIDByUDID[$0.udid] == id }) else { continue }
+            // It may have left this network asleep: that session dials a
+            // service that will not come back.
+            for stale in sessions where stale.deviceID == id && !stale.onUSB { end(stale) }
+            // An unidentified session may be this device, about to say so.
+            guard !sessions.contains(where: { !$0.failed && ($0.deviceID == id || $0.deviceID == nil) })
+            else { continue }
+            Log.info("\(receiver.name) opened the app on the tailnet — connecting")
+            connect(to: .tailnet(receiver))
+            return
         }
     }
 
@@ -687,7 +770,7 @@ final class SenderController: ObservableObject {
     /// withdrawal that persists counts. One-shot, guarded re-check, so
     /// overlapping browse events at worst repeat an idempotent call.
     private func endSessionsWhoseServiceVanished() {
-        for session in sessions where !session.onUSB {
+        for session in sessions where !session.onUSB && !session.overTailnet {
             guard wifiService(for: session) == nil else { continue }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak session] in
                 guard let self, let session,
@@ -725,6 +808,10 @@ final class SenderController: ObservableObject {
             return device.name
         })
         for s in sessions {
+            if case .tailnet(let receiver) = s.target, usbSessionIDs.contains(receiver.installID) {
+                Log.info("two sessions for one device — keeping the cable, dropping \(s.id)")
+                end(s)
+            }
             guard case .wifi(let result) = s.target else { continue }
             let duplicate = (s.deviceID.map { usbSessionIDs.contains($0) } ?? false)
                 || (txtID(of: result).map { usbSessionIDs.contains($0) } ?? false)
@@ -748,6 +835,8 @@ final class SenderController: ObservableObject {
             return udid.flatMap(AOA.serial(fromUDID:)) == nil ? "iPhone / iPad" : "Android device"
         case .wifi(let result):
             return serviceName(of: result) ?? "WiFi device"
+        case .tailnet(let receiver):
+            return receiver.name
         }
     }
 
@@ -795,6 +884,8 @@ final class SenderController: ObservableObject {
                 .flatMap { activeSession(coveringUSB: $0) }
         case .wifi(let result):
             covering = activeSession(coveringWiFi: result)
+        case .tailnet(let receiver):
+            covering = sessions.first { !$0.failed && $0.deviceID == receiver.installID }
         default:
             covering = nil
         }
@@ -815,6 +906,8 @@ final class SenderController: ObservableObject {
                 openToConnectPolicy.userConnected(installID)
             }
             if userInitiated, let name = serviceName(of: result) { cableOptOut.remove(name) }
+        case .tailnet(let receiver):
+            if userInitiated { openToConnectPolicy.userConnected(receiver.installID) }
         }
 
         let transport: SenderTransport
@@ -830,8 +923,15 @@ final class SenderController: ObservableObject {
             }
         case .wifi(let result):
             transport = .tcp(result.endpoint)
+        case .tailnet(let receiver):
+            guard let port = NWEndpoint.Port(rawValue: Tailnet.receiverPort) else { return }
+            transport = .tcp(.hostPort(host: NWEndpoint.Host(receiver.ip), port: port))
         }
 
+        // Best can ask for 60 Mbps, more than a trip over the internet can be
+        // expected to carry.
+        var quality = quality
+        if case .tailnet = target, quality == .best { quality = .balanced }
         let name = label(for: target)
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
@@ -840,7 +940,10 @@ final class SenderController: ObservableObject {
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
+            session.deviceID = txtID(of: result)
         }
+        if case .tailnet(let receiver) = target { session.deviceID = receiver.installID }
+        sender.onConnectionChange = { [weak session] connected in session?.connected = connected }
         sender.onStatus = { [weak session] text in
             // Retry loops re-announce the same status every second (e.g. the
             // asleep wait) — only a change is worth the UI churn and the log line.
@@ -892,7 +995,15 @@ final class SenderController: ObservableObject {
             let target = session.target
             Log.info("session \(session.id) asleep — display down, waiting for wake")
             self.end(session)
+            if session.overTailnet, self.openToConnect, self.findOverTailscale {
+                // The search finds it again, wherever it wakes up.
+                self.receiverLeft(session)
+                return
+            }
             self.connect(to: target, awaitingWake: true)
+            if let next = self.session(for: target.sessionID), next.deviceID == nil {
+                next.deviceID = session.deviceID
+            }
         }
         sender.onCaptureStoppedByUser = { [weak self, weak session] in
             // The user stopped the capture in the system UI — same intent as
@@ -951,6 +1062,7 @@ final class SenderController: ObservableObject {
     func disconnect(_ session: DeviceSession) {
         switch session.target {
         case .usb: usbDisabled.insert(session.id)
+        case .tailnet: break   // the hold below covers it
         case .wifi:
             wifiRemembered.remove(session.id)
             if let name = session.wifiServiceName, everOnCable.contains(name) {
@@ -1005,7 +1117,9 @@ final class SenderController: ObservableObject {
             switch (usbTarget != nil, wifiTarget != nil) {
             case (true, true): return "USB · WiFi"
             case (true, false): return "USB"
-            case (false, true): return "WiFi"
+            case (false, true):
+                if case .tailnet = wifiTarget { return "Tailscale" }
+                return "WiFi"
             default: return ""
             }
         }
@@ -1058,6 +1172,17 @@ final class SenderController: ObservableObject {
                 coveredSessionIDs.insert(covering.id)
             }
             entries.append(DeviceEntry(id: "service:\(name)", name: name,
+                                       usbTarget: nil, wifiTarget: target))
+        }
+        let onLAN = Set(discovered.compactMap(txtID(of:)))
+        for receiver in tailnetReceivers where !onLAN.contains(receiver.installID)
+            && !usbDevices.contains(where: { installIDByUDID[$0.udid] == receiver.installID }) {
+            let target = ConnectionTarget.tailnet(receiver)
+            // Its live session may have another identity; that one has its own row.
+            guard !sessions.contains(where: { $0.deviceID == receiver.installID && $0.id != target.sessionID })
+            else { continue }
+            coveredSessionIDs.insert(target.sessionID)
+            entries.append(DeviceEntry(id: target.sessionID, name: receiver.name,
                                        usbTarget: nil, wifiTarget: target))
         }
         // Sessions whose device vanished from discovery (e.g. Bonjour record
@@ -1221,6 +1346,12 @@ struct ContentView: View {
                     Text("Applies to devices that were connected to this Mac before. Quit the app on the device to disconnect. Use it only on a network you trust: WiFi connections are not encrypted or authenticated.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if controller.openToConnect {
+                        Toggle("Also find them over Tailscale", isOn: $controller.findOverTailscale)
+                        Text("For devices away from this network. Needs Tailscale running on both. Best quality is lowered to Balanced there.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {

@@ -42,6 +42,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // recording indicator all torn down) instead of dialing forever or
     // silently coming back over a different transport.
     @MainActor var onDisconnected: (() -> Void)?
+    /// The connection came up or went down; the session may outlive both.
+    @MainActor var onConnectionChange: ((_ connected: Bool) -> Void)?
     // Fired when the receiver announces its device locked. The controller
     // ends this session — an invisible display strands the cursor — and
     // starts a fresh one that waits for the wake.
@@ -154,7 +156,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var dropsNetTotal = 0
     private var needsKeyframe = true
     private var connectionReady = false {
-        didSet { portal.setLink(connection, ready: connectionReady) }
+        didSet {
+            portal.setLink(connection, ready: connectionReady)
+            guard connectionReady != oldValue else { return }
+            let ready = connectionReady
+            Task { @MainActor in self.onConnectionChange?(ready) }
+        }
     }
     // Queue-confined. A reconnect can land on a different receiver app at the
     // same address (e.g. an H.264-only release build): until this connection's
