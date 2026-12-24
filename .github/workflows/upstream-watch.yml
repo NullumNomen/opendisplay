@@ -139,8 +139,11 @@ jobs:
               block conflicts
             elif [ "$TESTS" = success ]; then
               echo "**可以直接合并**：没有冲突，Mac 测试通过，iPad 版能编译。合并后还要在真机上试一下。"
+            elif [ "$TESTS" = failure ]; then
+              echo "**没有冲突，但合并后测试或编译没通过。** 看检查记录里的 test。"
             else
-              echo "**没有冲突，但合并后测试或编译没通过**（$TESTS）。"
+              # No free Mac at GitHub, or it ran out of time.
+              echo "**没有冲突，但测试没跑成**（$TESTS），还不知道能不能用。在检查记录里点 Re-run failed jobs 重试，结果会更新到这里。"
             fi
             echo
             echo "[检查记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
@@ -148,8 +151,15 @@ jobs:
             echo "上游新增 $(wc -l < commits) 个提交："
             block commits
           } > body.md
-          gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md \
-            --assignee "$GITHUB_REPOSITORY_OWNER"
+          export title
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" -L 500 --json number,title \
+            -q 'map(select(.title == env.title)) | .[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue edit "$open" -R "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md \
+              --assignee "$GITHUB_REPOSITORY_OWNER"
+          fi
 
   # Work this fork carries itself. Once upstream has it, there is less to maintain.
   pull-requests:
