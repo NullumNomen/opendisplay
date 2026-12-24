@@ -373,6 +373,8 @@ nothing before it arrives.
   cursor datagrams (section 6.3). Present only while that listener is
   actually bound. Absent means the receiver takes cursor positions over
   TCP only. Additive at `pv` 3, no bump.
+* `audioPort` (int, optional): a UDP port on the receiver that accepts
+  sound (section 6.9). Present only while that listener is actually bound.
 * `addrs` (array of strings, optional): every IP address the receiver is
   reachable on (section 6.4). Link-local IPv6 entries carry no zone id.
   The receiver SHOULD re-send `hello` when this set changes (a cable
@@ -866,6 +868,27 @@ Receivers that are not a computer of their own (phones, tablets) never offer
 a portal. The official Mac sender does not forward media keys, and takes
 the pointer back if secure input turns on while it is away.
 
+### 6.9 Audio side channel (UDP)
+
+The sender's sound, beside the video so that neither can hold up the other.
+
+* **Capability-gated and optional.** A receiver that plays sound binds a UDP
+  listener (the official receiver uses TCP port + 2, so 9002 by default) and
+  advertises it as `hello.audioPort`. The sender dials the same host the TCP
+  connection reached. Not available over usbmuxd. The receiver MUST only
+  accept a flow from the host of the current TCP session, and uses the newest.
+* **Datagram format.** One datagram is one packet, big-endian: codec (1 byte,
+  1 = Opus at 48 kHz with 10 ms per packet), flags (1 byte), channels (1 byte,
+  1 or 2), a reserved zero byte, `sequence` (uint32, +1 per datagram, wraps),
+  `ptsMs` (IEEE 754 double, capture time of the first sample on the sender's
+  clock, as for video), then the Opus packet. A receiver MUST drop a datagram
+  it cannot read.
+* **Silence.** A sender SHOULD stop sending after a second of silence. Flag
+  bit 0 marks the last packet before that, so the receiver does not take the
+  quiet for a bad link.
+* **Report.** While sound arrives the receiver sends `audioStats` over TCP
+  every five seconds. It is diagnostic only.
+
 ## 7. Coordinate spaces and units
 
 The most common third-party bug is a unit mismatch, so here is every space
@@ -1013,6 +1036,7 @@ Mechanics at a glance (the policy behind them lives in COMPATIBILITY.md):
 | 3 (additive) | `hello.videoCaps`, `displayMaxFrameRate`, and `streamConfig` (6.5); legacy peers remain implicit H.264 |
 | 3 (additive) | `hello.power` and `power` (6.6); direct cable only |
 | 3 (additive) | `hello.panel` (6.7); `pixelsWide/High/scale` deprecated, removed at the next bump |
+| 6 (additive) | `hello.audioPort`, `audioStats` and the UDP audio side channel (6.9); optional, no bump |
 | 3 (additive) | `portal` and the `portal*` messages (6.8); direct cable only |
 | 4 (proposed, local preview) | Optional physical keyboard, absolute pointer, hardware scroll and reset |
 | 5 (proposed, local preview) | Relative whole-desktop pointer, with pv 4 fallback |
@@ -1077,3 +1101,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-09-30 | Additive: `hello.power` and `power`, direct cable only (section 6.6) |
 | 2026-10-01 | Additive: `hello.panel`, the sender decides the desktop (section 6.7); limits are in the current orientation (6.5); `pixelsWide/High/scale` deprecated |
 | 2026-12-10 | Additive: the input portal, `portal` and the `portal*` messages, direct cable only (section 6.8) |
+| 2026-12-24 | Additive: `hello.audioPort` and the UDP audio side channel (section 6.9) |

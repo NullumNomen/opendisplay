@@ -243,6 +243,10 @@ final class SenderController: ObservableObject {
         didSet { UserDefaults.standard.set(highFrameRate, forKey: "highFrameRate") }
     }
 
+    @Published var streamsSound = UserDefaults.standard.bool(forKey: "streamsSound") {
+        didSet { UserDefaults.standard.set(streamsSound, forKey: "streamsSound") }
+    }
+
     var running: Bool { !sessions.isEmpty }
 
     private var browser: NWBrowser?
@@ -939,7 +943,7 @@ final class SenderController: ObservableObject {
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
                                awaitingWake: awaitingWake, followsLinkSpeed: awayFromHere,
-                               highFrameRate: highFrameRate)
+                               highFrameRate: highFrameRate, streamsSound: streamsSound)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -1347,6 +1351,14 @@ struct ContentView: View {
                     Toggle("120 fps (experimental)", isOn: $controller.highFrameRate)
                         .onChange(of: controller.highFrameRate) { controller.restartAll() }
                     Text("For a receiver with a 120 Hz screen on this network. Uses more power and bandwidth.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Play this Mac's sound on the device (experimental)", isOn: $controller.streamsSound)
+                        .onChange(of: controller.streamsSound) { controller.restartAll() }
+                    Text("Over WiFi, not USB. The Mac keeps playing at its own volume: mute it to hear only the device.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

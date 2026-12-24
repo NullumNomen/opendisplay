@@ -165,6 +165,12 @@ targets:
       - Mac/OpenToConnect.swift
       - Mac/Tailnet.swift
       - Mac/LinkRate.swift
+      - Mac/AudioEncoder.swift
+      - Mac/AudioSender.swift
+      - Shared/AudioPacket.swift
+      - Shared/AudioCodec.swift
+      - Shared/AudioJitterBuffer.swift
+      - Shared/AudioReceiver.swift
       - Mac/StreamConfiguration.swift
       - Mac/VirtualCanvasSizing.swift
       - Mac/PhoneInfo.swift

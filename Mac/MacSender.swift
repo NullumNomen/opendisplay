@@ -408,6 +408,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                                  displayMaxFrameRate: info.displayMaxFrameRate,
                                                  receiverCapabilities: info.videoCaps)
     }
+    /// Nil unless the user asked for sound.
+    private let audio: AudioSender?
     /// The path leaves the local network: adapt the bitrate, see LinkRate.
     private let followsLinkSpeed: Bool
     private var linkRate: LinkRate?          // under linkRateLock: the encoder is set up off `queue`
@@ -424,8 +426,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
          identityOffset: UInt32 = 0, awaitingWake: Bool = false,
-         followsLinkSpeed: Bool = false, highFrameRate: Bool = false) {
+         followsLinkSpeed: Bool = false, highFrameRate: Bool = false,
+         streamsSound: Bool = false) {
         self.highFrameRate = highFrameRate
+        self.audio = streamsSound ? AudioSender() : nil
         self.followsLinkSpeed = followsLinkSpeed
         self.transport = transport
         self.endpointName = name
@@ -1393,6 +1397,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the encoder for ~13ms — headroom prevents SCK starvation drops.
         config.queueDepth = 8
         config.showsCursor = !localCursor
+        if audio != nil { AudioSender.configure(config) }
 
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -1427,6 +1432,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if let audio {
+                do {
+                    try stream.addStreamOutput(audio, type: .audio, sampleHandlerQueue: audio.queue)
+                } catch {
+                    Log.info("audio: cannot be captured (\(error)), picture only")
+                }
+            }
             self.stream = stream
             try await stream.startCapture()
         } catch {
@@ -1489,6 +1501,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // them.
         queue.async { [weak self] in
             self?.closeCursorChannel()
+            self?.audio?.close()
             self?.stopUpgradeProbing()
             self?.captureRecoveryWork?.cancel()
             self?.captureRecoveryWork = nil
@@ -1533,6 +1546,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.connection?.cancel()
             self.connection = nil
             self.closeCursorChannel()
+            self.audio?.close()
             self.stopUpgradeProbing()
             self.pendingSends = 0
             self.encoder?.forgetInFlight()
@@ -2010,6 +2024,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         stopUpgradeProbing()
         dialGeneration += 1   // a redial in flight must not clobber this
         closeCursorChannel()  // rebuilt from the next hello on the new path
+        audio?.close()
         // Close the video gate before publishing the new socket. Encoded
         // callbacks deliver on `queue` and carry the old connection generation,
         // so anything already in flight is either sent on WiFi before this
@@ -2259,6 +2274,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         connection?.cancel()
         connection = nil
         closeCursorChannel()   // rebuilt from the next hello
+        audio?.close()
         pendingSends = 0
         encoder?.forgetInFlight()
         queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -2583,6 +2599,18 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         udp.start(queue: queue)
     }
 
+    /// Sound goes to the host the video connection reached. No UDP over usbmuxd.
+    private func openAudioChannel(port: Int?) {
+        guard let audio else { return }
+        guard let port, case .tcp = transport, connectionReady,
+              case .hostPort(let host, _)? = connection?.currentPath?.remoteEndpoint else {
+            Log.info("audio: not available on this connection")
+            audio.close()
+            return
+        }
+        audio.open(host: host, port: port)
+    }
+
     private func closeCursorChannel() {
         cursorNetworkLock.lock()
         let oldConnection = cursorConnection
@@ -2693,6 +2721,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 dropsEncThisWindow = 0
                 dropsNetThisWindow = 0
             }
+        case "audioStats":
+            audio?.takeSent { sent in
+                let values = obj.filter { $0.key != "type" }.sorted { $0.key < $1.key }
+                Log.info("AUDIO-STATS sent=\(sent) " + values.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+            }
         case "cursorAck":
             // The receiver saw our first datagram: the side channel delivers,
             // stop mirroring positions onto TCP (PROTOCOL.md 6.3).
@@ -2717,6 +2750,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 } else {
                     closeCursorChannel()
                 }
+                openAudioChannel(port: info.audioPort)
                 let addrs = info.addrs ?? []
                 if addrs != peerAddrs {
                     let firstHello = peerAddrs.isEmpty

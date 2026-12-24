@@ -146,6 +146,8 @@ final class StreamReceiver: ObservableObject {
     private var cursorUpdatesThisWindow = 0
     private var cursorLostThisWindow = 0
     private var cursorPort: UInt16 { port &+ 1 }
+    private lazy var audio = AudioReceiver(port: port &+ 2)
+    private var audioPort: UInt16?   // offered in hello while it listens
     private let queue = DispatchQueue(label: "receiver.video")
     private var buffer = Data()
     private var formatDesc: CMVideoFormatDescription?
@@ -455,6 +457,7 @@ final class StreamReceiver: ObservableObject {
             guard paused != self.renderingPaused else { return }
             self.renderingPaused = paused
             Log.info(paused ? "rendering paused (backgrounded)" : "rendering resumed")
+            self.audio.setPaused(paused)
             if !paused {
                 self.displayLayer.flush()
                 if self.connection?.state == .ready {
@@ -497,6 +500,7 @@ final class StreamReceiver: ObservableObject {
                 self.listener = nil
                 self.listenerHealthy = false
                 self.stopCursorListener()
+                self.audio.stop()
                 self.setConnected(false)
                 self.setStatus(status)
                 completion?()
@@ -722,6 +726,24 @@ final class StreamReceiver: ObservableObject {
         }
         listener?.start(queue: queue)
         startCursorListener()
+        startAudio()
+    }
+
+    private func startAudio() {
+        audio.onPortChange = { [weak self] port in
+            guard let self else { return }
+            self.queue.async {
+                guard self.audioPort != port else { return }
+                self.audioPort = port
+                // A hello may already be out without it.
+                if let conn = self.connection, conn.state == .ready { self.sendHello(on: conn) }
+            }
+        }
+        audio.onReport = { [weak self] report in
+            guard let self else { return }
+            self.queue.async { self.sendControl(report) }
+        }
+        audio.listen()
     }
 
     /// iOS refuses a service type the running app's Info.plist does not list
@@ -755,6 +777,11 @@ final class StreamReceiver: ObservableObject {
         cursorConnection?.cancel()
         cursorConnection = nil
         resetStreamState()
+        if case .hostPort(let host, _) = conn.endpoint {
+            audio.beginSession(with: host)
+        } else {
+            audio.beginSession(with: nil)
+        }
         cursorHandshake.resetFlow()
         portalRefusalLogged = false
         portalGate = nil
@@ -868,6 +895,7 @@ final class StreamReceiver: ObservableObject {
             if offsetSamples.count > 15 { offsetSamples.removeFirst() }
             if let best = offsetSamples.min(by: { $0.rtt < $1.rtt }) {
                 clockOffsetMs = best.offset
+                audio.setClockOffset(best.offset)
             }
             lastRttMs = rtt
         case "ping":
@@ -1049,6 +1077,7 @@ final class StreamReceiver: ObservableObject {
         // so a sender never dials a port nobody answers on.
         let announcesCursorPort = includeCursorPort && cursorListenerReady
         if announcesCursorPort { hello["cursorPort"] = Int(cursorPort) }
+        if includeCursorPort, let audioPort { hello["audioPort"] = Int(audioPort) }
         // Additive: decode ceiling (PROTOCOL.md 6.5) — ask for the full
         // desktop but a stream no larger than this machine can decode.
         if let maxEncodeWide, let maxEncodeHigh {
