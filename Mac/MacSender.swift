@@ -407,9 +407,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private let linkRateLock = NSLock()
     // The rest only on `queue`.
     private var linkReport: NWConnection.PendingDataTransferReport?
-    private var linkSentBytes = 0
-    private var linkWorstWait: TimeInterval = 0
-    private var linkSends: [Date] = []       // frames not yet taken by the stack
+    private var linkLookedAt = Date.distantPast
+    private var linkBacklog = 0              // bytes the stack took and has not sent
+    private var linkStuckLooks = 0
+    /// Frames would only queue behind the backlog: skip captures until it drained.
+    private var linkBacklogged = false
+    private static let linkCheckInterval: TimeInterval = 0.25
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
@@ -1792,9 +1795,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         connectionReady = true
         linkReport = nil
-        linkSends = []
-        linkSentBytes = 0
-        linkWorstWait = 0
+        linkBacklog = 0
+        linkStuckLooks = 0
+        linkBacklogged = false
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
         cancelDropReplayTimer()
@@ -2278,9 +2281,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Once a second: how did the link cope, and what may the encoder spend?
+    /// How does the link cope, and what may the encoder spend? See LinkRate.
     private func scheduleLinkCheck() {
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+        queue.asyncAfter(deadline: .now() + Self.linkCheckInterval) { [weak self] in
             guard let self, !self.stopped else { return }
             self.checkLink()
             self.scheduleLinkCheck()
@@ -2291,30 +2294,44 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let report = linkReport
         linkReport = nil
         guard connectionReady, let conn = connection else { return }
+        // The next report starts before this one ends, so no byte is missed.
         linkReport = conn.startDataTransferReport()
-        // A frame still waiting counts with the time it has waited so far.
-        let wait = max(linkWorstWait, linkSends.first.map { Date().timeIntervalSince($0) } ?? 0)
-        let sentBits = Double(linkSentBytes) * 8
-        linkSentBytes = 0
-        linkWorstWait = 0
+        let now = Date()
+        let duration = now.timeIntervalSince(linkLookedAt)
+        linkLookedAt = now
         guard let report else { return }
         report.collect(queue: queue) { [weak self] result in
             guard let self, self.connection === conn else { return }
-            let path = result.aggregatePathReport
-            let second = LinkRate.Second(
-                sentBits: sentBits, worstSendWait: wait,
-                smoothedRTT: path.transportSmoothedRTT > 0 ? path.transportSmoothedRTT : nil,
-                minimumRTT: path.transportMinimumRTT > 0 ? path.transportMinimumRTT : nil)
-            self.linkRateLock.lock()
-            let changed = self.linkRate?.observe(second) == true ? self.linkRate?.bitrate : nil
-            self.linkRateLock.unlock()
-            guard let bitrate = changed else { return }
-            Log.info(String(format: "link: %.1f -> %.1f Mbps (sent %.1f, waited %.0f ms, rtt %.0f ms)",
-                            Double(self.baseBitrate) / 1e6, Double(bitrate) / 1e6, sentBits / 1e6,
-                            wait * 1000, path.transportSmoothedRTT * 1000))
-            self.baseBitrate = bitrate
-            self.encoder?.setBitrate(bitrate)
+            self.linkLooked(result.aggregatePathReport, duration: duration)
         }
+    }
+
+    private func linkLooked(_ path: NWConnection.DataTransferReport.PathReport, duration: TimeInterval) {
+        let sent = Int(path.sentTransportByteCount)
+        // Retransmissions count as sent, hence never below zero.
+        linkBacklog = max(0, linkBacklog + Int(path.sentApplicationByteCount) - sent)
+        // A backlog nothing leaves for two seconds is a counting error or a dead
+        // link; the watchdog looks after the latter. Never hold frames for it.
+        linkStuckLooks = sent == 0 && linkBacklog > 0 ? linkStuckLooks + 1 : 0
+        if linkStuckLooks >= 8 { linkBacklog = 0; linkStuckLooks = 0 }
+        let look = LinkRate.Look(
+            duration: duration, sentBits: Double(sent) * 8, backlogBits: Double(linkBacklog) * 8,
+            smoothedRTT: path.transportSmoothedRTT > 0 ? path.transportSmoothedRTT : nil,
+            minimumRTT: path.transportMinimumRTT > 0 ? path.transportMinimumRTT : nil)
+        linkRateLock.lock()
+        let changed = linkRate?.observe(look) == true ? linkRate?.bitrate : nil
+        let delay = linkRate?.backlogDelay ?? 0
+        linkRateLock.unlock()
+        linkBacklogged = delay > 0.25
+        guard let bitrate = changed else { return }
+        // Cuts and every noticeable rise; the small steps up would fill the log.
+        if bitrate < baseBitrate || bitrate / 2_000_000 != baseBitrate / 2_000_000 {
+            Log.info(String(format: "link: %.1f -> %.1f Mbps (sending %.1f, backlog %d KB = %.0f ms, rtt %.0f ms)",
+                            Double(baseBitrate) / 1e6, Double(bitrate) / 1e6, look.sentBits / duration / 1e6,
+                            linkBacklog / 1000, delay * 1000, path.transportSmoothedRTT * 1000))
+        }
+        baseBitrate = bitrate
+        encoder?.setBitrate(bitrate)
     }
 
     private func scheduleWatchdog() {
@@ -3015,7 +3032,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func isPipelineBackedUp() -> Bool {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
-        return encoderIsBusy || pendingSends >= maxPendingSends
+        return encoderIsBusy || pendingSends >= maxPendingSends || linkBacklogged
     }
 
     /// Schedule (or reset) a one-shot replay of `lastPixelBuffer` after drops.
@@ -3124,7 +3141,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         case "pending_encode":
             drop = encoderIsBusy
         case "pending_sends":
-            drop = pendingSends >= maxPendingSends
+            drop = pendingSends >= maxPendingSends || linkBacklogged
         default:
             drop = false
         }
@@ -3330,15 +3347,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         var frame = Data(bytes: &header, count: 4)
         frame.append(payload)
         pendingSends += 1
-        let generation = connectionGeneration
-        if followsLinkSpeed { linkSends.append(Date()) }
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.pendingSends -= 1
-            if self.followsLinkSpeed, generation == self.connectionGeneration, !self.linkSends.isEmpty {
-                self.linkWorstWait = max(self.linkWorstWait, Date().timeIntervalSince(self.linkSends.removeFirst()))
-                self.linkSentBytes += frame.count
-            }
             if let error {
                 Log.info("send error: \(error)")
                 return
