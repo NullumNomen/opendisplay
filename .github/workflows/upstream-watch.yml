@@ -70,7 +70,7 @@ jobs:
           { echo "ref=$ref"; echo "sha=$sha"; echo "name=$name"; echo "clean=$clean"; } >> "$GITHUB_OUTPUT"
           echo "$name: merges cleanly: $clean" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.look.outputs.sha != ''
         with:
           name: report
@@ -116,7 +116,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: report
       - name: Open an issue
