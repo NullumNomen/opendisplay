@@ -255,13 +255,28 @@ final class SenderController: ObservableObject {
     //    reshuffle — the earlier no-switching policy existed because
     //    migration used to mean destroying and recreating the session.
     //  - WiFi devices the user connected before (wifiRemembered) reconnect
-    //    in a short window at LAUNCH only — never mid-session.
+    //    in a short window at LAUNCH only — never mid-session, unless the
+    //    user turned on openToConnect.
     // `-autostart NO` disables all auto-connecting, including migrations.
     private var usbDisabled = Set(UserDefaults.standard.stringArray(forKey: "usbDisabled") ?? []) {
         didSet { UserDefaults.standard.set(Array(usbDisabled), forKey: "usbDisabled") }
     }
     private var wifiRemembered = Set(UserDefaults.standard.stringArray(forKey: "wifiRemembered") ?? []) {
         didSet { UserDefaults.standard.set(Array(wifiRemembered), forKey: "wifiRemembered") }
+    }
+    // "Connect when a known device opens the app" (off by default): every
+    // receiver that connected once is then dialed whenever it appears on the
+    // network, see OpenToConnectPolicy.
+    @Published var openToConnect = UserDefaults.standard.bool(forKey: "openToConnect") {
+        didSet {
+            UserDefaults.standard.set(openToConnect, forKey: "openToConnect")
+            if openToConnect { connectOpened() }
+        }
+    }
+    private var openToConnectPolicy = OpenToConnectPolicy()
+    private var openToConnectSettle: Task<Void, Never>?
+    private var knownInstallIDs = Set(UserDefaults.standard.stringArray(forKey: "knownInstallIDs") ?? []) {
+        didSet { UserDefaults.standard.set(Array(knownInstallIDs), forKey: "knownInstallIDs") }
     }
     // Install id learned from each USB device's hello, persisted, so the
     // same hardware is recognized across transports even when the user
@@ -317,6 +332,7 @@ final class SenderController: ObservableObject {
             try? await Task.sleep(for: .seconds(2))
             self.wifiAutoConnectArmed = true
             self.autoConnect()
+            self.connectOpened()
         }
     }
 
@@ -335,8 +351,10 @@ final class SenderController: ObservableObject {
                 self.discovered = Array(results)
                 self.logDiscoveredReceivers()
                 self.endSessionsWhoseServiceVanished()
+                self.openToConnectPolicy.receiversVisible(Set(results.compactMap(self.txtID(of:))))
                 self.autoConnect()
                 self.connectNewlyCabled()
+                self.connectOpened()
             }
         }
         browser.start(queue: .main)
@@ -473,6 +491,9 @@ final class SenderController: ObservableObject {
                 connect(to: .usb(udid: device.udid))
             }
         }
+        // connectOpened() covers this by install id. Matching by name here would
+        // redial a receiver that just quit, or a stranger's device of that name.
+        guard !openToConnect else { return }
         guard wifiAutoConnectArmed, Date() < wifiAutoConnectDeadline else { return }
         for result in discovered {
             let target = ConnectionTarget.wifi(result)
@@ -523,6 +544,35 @@ final class SenderController: ObservableObject {
                   !usbDevices.contains(where: { sameDevice(result, $0) }) else { continue }
             Log.info("\(name) appeared on the direct cable — connecting")
             connect(to: .wifi(result))
+        }
+    }
+
+    /// A known receiver's app was opened: connect to it, if the user turned
+    /// that on. Waits for the launch delay so a cabled device goes over USB.
+    private func connectOpened() {
+        guard openToConnect, autoConnectEnabled, wifiAutoConnectArmed else { return }
+        for result in discovered {
+            guard let id = txtID(of: result),
+                  openToConnectPolicy.shouldConnect(id, known: knownInstallIDs),
+                  activeSession(coveringWiFi: result) == nil,
+                  !sessions.contains(where: { !$0.failed && $0.deviceID == id }),
+                  // A plugged-in device belongs to the cable and its opt-out.
+                  !usbDevices.contains(where: { sameDevice(result, $0) }) else { continue }
+            Log.info("\(serviceName(of: result) ?? "receiver") opened the app — connecting")
+            connect(to: .wifi(result))
+        }
+    }
+
+    /// The receiver ended the session or its link was lost. Look again once
+    /// its old record had time to go away.
+    private func receiverLeft(_ session: DeviceSession) {
+        guard let id = session.deviceID else { return }
+        openToConnectPolicy.receiverLeft(id)
+        openToConnectSettle?.cancel()
+        openToConnectSettle = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(OpenToConnectPolicy.settleSeconds + 0.1))
+            guard !Task.isCancelled else { return }
+            self?.connectOpened()
         }
     }
 
@@ -718,6 +768,9 @@ final class SenderController: ObservableObject {
             if userInitiated, let udid { receiverClosedOnCable.remove(udid) }
         case .wifi(let result):
             wifiRemembered.insert(id)
+            if userInitiated, let installID = txtID(of: result) {
+                openToConnectPolicy.userConnected(installID)
+            }
             if userInitiated, let name = serviceName(of: result) { cableOptOut.remove(name) }
         }
 
@@ -756,6 +809,9 @@ final class SenderController: ObservableObject {
             guard let self, let session else { return }
             session.deviceID = info.id
             session.deviceKind = info.device
+            if let installID = info.id, !self.knownInstallIDs.contains(installID) {
+                self.knownInstallIDs.insert(installID)
+            }
             session.helloArrived(info)
             let power = (info.power ?? []).compactMap(PowerAction.init(rawValue:))
             if power != session.powerActions {
@@ -781,6 +837,7 @@ final class SenderController: ObservableObject {
             guard let self, let session else { return }
             Log.info("device disconnected — session \(session.id) stopped")
             self.end(session)
+            self.receiverLeft(session)
         }
         sender.onPeerSleeping = { [weak self, weak session] in
             // The device locked. Unlike a plain disconnect this is a
@@ -824,6 +881,7 @@ final class SenderController: ObservableObject {
                 self.receiverClosedOnCable.insert(udid)
             }
             self.end(session)
+            self.receiverLeft(session)
         }
         sessions.append(session)
         Task {
@@ -838,6 +896,9 @@ final class SenderController: ObservableObject {
                 // would keep holding this device's serial, and a parked
                 // live-looking session would swallow every future connect.
                 session.failed = true
+                // Not again on every browse event: only a click or reopening
+                // the app tries once more.
+                if let id = session.deviceID { self.openToConnectPolicy.holdUntilReopened(id) }
                 sender.stop()
             }
         }
@@ -857,6 +918,7 @@ final class SenderController: ObservableObject {
         // out too, or auto-connect resurrects the device moments later.
         if session.onUSB, let udid = session.usbUDID { usbDisabled.insert("usb:\(udid)") }
         if let name = session.wifiServiceName { wifiRemembered.remove("wifi:\(name)") }
+        if let id = session.deviceID { openToConnectPolicy.holdUntilReopened(id) }
         end(session)
     }
 
@@ -1106,6 +1168,14 @@ struct ContentView: View {
                     }
                     .onChange(of: controller.quality) { controller.restartAll() }
                     Text(controller.quality.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Connect when a known device opens the app",
+                           isOn: $controller.openToConnect)
+                    Text("Applies to devices that were connected to this Mac before. Quit the app on the device to disconnect. Use it only on a network you trust: WiFi connections are not encrypted or authenticated.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
