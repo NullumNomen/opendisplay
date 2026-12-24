@@ -2399,6 +2399,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Bonjour or Thunderbolt-bridged dial lands on the same interface. Any
     /// failure here is silent: the cursor keeps riding TCP.
     private func openCursorChannel(port: Int) {
+        #if DEBUG
+        // -udpCursor NO: keep the cursor on TCP, for A/B runs.
+        if UserDefaults.standard.object(forKey: "udpCursor") != nil,
+           !UserDefaults.standard.bool(forKey: "udpCursor") {
+            closeCursorChannel()
+            return
+        }
+        #endif
         guard case .tcp = transport, let conn = connection, connectionReady,
               port > 0, port <= Int(UInt16.max),
               let udpPort = NWEndpoint.Port(rawValue: UInt16(port)) else {

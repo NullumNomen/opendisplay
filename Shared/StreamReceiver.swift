@@ -529,7 +529,8 @@ final class StreamReceiver: ObservableObject {
         stopCursorListener()
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
+        // Not includePeerToPeer: the sender dials the host its TCP connection
+        // reached, and that listener is not peer-to-peer either.
         params.serviceClass = .responsiveData
         let udp: NWListener
         do {
