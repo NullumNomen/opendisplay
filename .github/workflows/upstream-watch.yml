@@ -1,0 +1,182 @@
+name: Upstream watch
+
+# Only in this fork. Looks weekly for a new upstream release, tries the merge
+# and the tests, and opens an issue. It never changes a branch.
+on:
+  schedule:
+    - cron: "17 0 * * 1"   # Monday 09:17 in Japan
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream ref to try instead of the latest release, e.g. refs/pull/276/head
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: upstream-watch
+
+env:
+  UPSTREAM: peetzweg/opendisplay
+
+jobs:
+  look:
+    if: github.repository != 'peetzweg/opendisplay'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      ref: ${{ steps.look.outputs.ref }}
+      sha: ${{ steps.look.outputs.sha }}
+      name: ${{ steps.look.outputs.name }}
+      clean: ${{ steps.look.outputs.clean }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Look for something new and try the merge
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          ref="$ASKED"
+          name="$ASKED"
+          if [ -z "$ref" ]; then
+            name=$(gh api "repos/$UPSTREAM/releases/latest" -q .tag_name)
+            ref="refs/tags/$name"
+          fi
+          [[ "$ref" =~ ^refs/[A-Za-z0-9._/-]+$ ]] || { echo "unexpected ref"; exit 1; }
+          git fetch -q "https://github.com/$UPSTREAM.git" "$ref"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if git merge-base --is-ancestor "$sha" HEAD; then
+            echo "$name is already in this branch" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          known=$(gh issue list -R "$GITHUB_REPOSITORY" --state all -L 500 --json title -q '.[].title')
+          if [ -z "$ASKED" ] && grep -qxF "上游新版本 $name" <<< "$known"; then
+            echo "$name was reported before" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mkdir report
+          git log --no-merges --format=%s "HEAD..$sha" > report/commits
+          clean=true
+          git merge-tree --write-tree --name-only --no-messages HEAD "$sha" > merge || clean=false
+          tail -n +2 merge > report/conflicts
+          { echo "ref=$ref"; echo "sha=$sha"; echo "name=$name"; echo "clean=$clean"; } >> "$GITHUB_OUTPUT"
+          echo "$name: merges cleanly: $clean" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.look.outputs.sha != ''
+        with:
+          name: report
+          path: report
+          retention-days: 7
+
+  # Runs upstream's code, so it gets no token that could change anything.
+  test:
+    needs: look
+    if: needs.look.outputs.clean == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge, only on this machine
+        env:
+          REF: ${{ needs.look.outputs.ref }}
+          SHA: ${{ needs.look.outputs.sha }}
+        run: |
+          git fetch -q "https://github.com/$UPSTREAM.git" "$REF"
+          git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit "$SHA"
+      - run: brew install xcodegen && xcodegen generate
+      - name: Test the Mac app
+        run: |
+          xcodebuild test -project OpenSidecar.xcodeproj -scheme OpenSidecarMac \
+            -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Build the iPad app
+        run: |
+          xcodebuild build -project OpenSidecar.xcodeproj -scheme OpenSidecariOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+  report:
+    needs: [look, test]
+    if: ${{ !cancelled() && needs.look.outputs.sha != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: report
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.look.outputs.name }}
+          REF: ${{ needs.look.outputs.ref }}
+          CLEAN: ${{ needs.look.outputs.clean }}
+          TESTS: ${{ needs.test.result }}
+        run: |
+          set -euo pipefail
+          title="上游新版本 $NAME"
+          [[ "$REF" == refs/tags/* ]] || title="试合并 $NAME"
+          # Commit subjects are other people's text: in a code block they
+          # neither notify anyone nor link back to upstream.
+          block() { echo '````'; head -n 60 "$1" | tr -d '`'; echo '````'; }
+          {
+            if [ "$CLEAN" != true ]; then
+              echo "**有冲突，需要手动合并。** 冲突文件："
+              block conflicts
+            elif [ "$TESTS" = success ]; then
+              echo "**可以直接合并**：没有冲突，Mac 测试通过，iPad 版能编译。合并后还要在真机上试一下。"
+            else
+              echo "**没有冲突，但合并后测试或编译没通过**（$TESTS）。"
+            fi
+            echo
+            echo "[检查记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            echo "上游新增 $(wc -l < commits) 个提交："
+            block commits
+          } > body.md
+          gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md \
+            --assignee "$GITHUB_REPOSITORY_OWNER"
+
+  # Work this fork carries itself. Once upstream has it, there is less to maintain.
+  pull-requests:
+    if: github.repository != 'peetzweg/opendisplay'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Report the ones that were merged or closed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          known=$(gh issue list -R "$GITHUB_REPOSITORY" --state all -L 500 --json title -q '.[].title')
+          while read -r number what; do
+            state=$(gh api "repos/$UPSTREAM/pulls/$number" -q 'if .merged_at then "已合并" else .state end')
+            echo "$number $state" >> "$GITHUB_STEP_SUMMARY"
+            [ "$state" != open ] || continue
+            [ "$state" != closed ] || state="已关闭，未合并"
+            title="上游 PR $number（$what）$state"
+            ! grep -qxF "$title" <<< "$known" || continue
+            # redirect.github.com: a plain link would show up in upstream's thread.
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" \
+              --body "https://redirect.github.com/$UPSTREAM/pull/$number"
+          done <<'LIST'
+          316 键盘和触控板
+          274 声音
+          276 帧率设置
+          545 120 Hz
+          LIST
