@@ -143,6 +143,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // bottleneck fired. Never encode-then-discard: dropping here avoids wasting
     // VT work on frames that would only add latency.
     private var pendingSends = 0
+    /// Timestamp of `lastPixelBuffer` while the encoder was too busy to take
+    /// it; nil once any frame has been submitted since. On `queue`.
+    private var refusedFramePTS: CMTime?
     private let maxPendingSends = 3
     private let pipelineLock = NSLock()
     private var dropsEncThisWindow = 0
@@ -2790,21 +2793,26 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         #endif
         // Low-latency rate control, with a fallback for Macs that have none:
-        // see `VideoEncoder.specifications`. (`-lowlatency NO` for A/B.)
+        // see `VideoEncoder.specifications`. (`-lowlatency YES|NO` for A/B.)
+        let speedFirst = Self.prefersEncoderSpeed(configuration, quality: quality)
         let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
-            || UserDefaults.standard.bool(forKey: "lowlatency")
+            ? !speedFirst : UserDefaults.standard.bool(forKey: "lowlatency")
+        let configuredBitrate = speedFirst && !lowLatency
+            ? max(configuration.bitrate, Self.speedFirstBitrate) : configuration.bitrate
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
-        let bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuration.bitrate
+        let bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuredBitrate
         #else
-        let bitrate = configuration.bitrate
+        let bitrate = configuredBitrate
         #endif
         let created: VideoEncoder
         do {
             created = try VideoEncoder(
                 configuration: configuration, bitrate: bitrate,
-                lowLatencyRateControl: lowLatency, maxInFlight: maxPendingEncodes,
+                lowLatencyRateControl: lowLatency,
+                minFrameQP: speedFirst && !lowLatency ? Self.speedFirstMinQP : nil,
+                maxInFlight: maxPendingEncodes,
                 outputQueue: queue,
                 onPersistentFailure: { [weak self] failing in self?.handlePersistentFailure(of: failing) })
         } catch {
@@ -2819,6 +2827,29 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                        rateControl: created.rateControl))
         return created
     }
+
+    /// Full-resolution HEVC gives up low-latency rate control for encoder
+    /// speed. That mode refuses `PrioritizeEncodingSpeedOverQuality`
+    /// (-12900), and without it an M2 needs ~20 ms for 2732x2048: every other
+    /// 60 Hz capture finds the encoder busy, so the stream locks to 30 fps.
+    /// With it a frame takes ~13 ms.
+    static func prefersEncoderSpeed(_ configuration: VideoStreamConfiguration,
+                                    quality: StreamQuality) -> Bool {
+        quality == .best && configuration.codec == VideoStreamConfiguration.hevcCodec
+    }
+
+    /// The fast mode needs more bits for the same picture. Luma PSNR of
+    /// scrolling / settled text at 2732x2048: 41.7 / 48.0 dB with low-latency
+    /// rate control at 18 Mbps, 34.9 / 40.9 dB fast at 18, 45.5 / 49.7 dB
+    /// fast at 60. A ceiling: full-screen scrolling used about half of it.
+    static let speedFirstBitrate = 60_000_000
+
+    /// Without a floor the default rate controller spends spare bits on
+    /// re-coding the whole still picture every second or so: bursts of
+    /// 200+ KB between 8 KB frames, each a ~100 ms stall over WiFi (p95
+    /// latency 87 ms instead of 26). 10 ends that and keeps settled text at
+    /// 47.5 dB; 14 already costs 3 dB more.
+    static let speedFirstMinQP = 10
 
     /// The log line that says what a stream is encoded with. Support reads
     /// it in a user's log, and an A/B of two builds compares it.
@@ -2856,7 +2887,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
         guard connectionReady else { return }
-        if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
+        if shouldDropFrame(reason: "pending_encode") {   // encoder busy
+            refusedFramePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            return
+        }
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
         encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), generation: generation)
@@ -2920,6 +2954,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         timer.resume()
         dropReplayTimer = timer
+    }
+
+    /// On `queue`, once the encoder has a free slot: submit the newest capture
+    /// it refused while busy now, instead of waiting for the next capture or
+    /// the replay timer. Its own timestamp keeps the stream's in order.
+    private func submitRefusedFrame() {
+        guard let pts = refusedFramePTS, !stopped, connectionReady,
+              let pixelBuffer = lastPixelBuffer, !isPipelineBackedUp() else { return }
+        encode(pixelBuffer, pts: pts, generation: captureGenerationNow)
     }
 
     private func cancelDropReplayTimer() {
@@ -3021,6 +3064,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, generation: UInt64) {
+        refusedFramePTS = nil
         guard generation == captureGenerationNow, let encoder else { return }
         guard shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
             // Preserve the latest changed frame if capture goes idle before the
@@ -3055,6 +3099,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
             framed.append(frame.data)
             self.sendFramedOnQueue(framed)
+            self.submitRefusedFrame()
         }
         switch submission {
         case .submitted:

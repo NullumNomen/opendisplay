@@ -233,6 +233,7 @@ final class VideoEncoder {
     ///   - bitrate: Average bitrate, when it is not the configuration's.
     ///   - lowLatencyRateControl: Ask for low-latency rate control first
     ///     (see `specifications`).
+    ///   - minFrameQP: Lower bound for the quantizer, when there is one.
     ///   - maxInFlight: Frames allowed in flight at once.
     ///   - outputQueue: A serial queue for completions and
     ///     `onPersistentFailure`. A frame stops counting as in flight in the
@@ -246,6 +247,7 @@ final class VideoEncoder {
     convenience init(configuration: VideoStreamConfiguration,
                      bitrate: Int? = nil,
                      lowLatencyRateControl: Bool = true,
+                     minFrameQP: Int? = nil,
                      maxInFlight: Int = 1,
                      outputQueue: DispatchQueue,
                      log: @escaping (String) -> Void = { Log.info($0) },
@@ -253,7 +255,8 @@ final class VideoEncoder {
         try self.init(configuration: configuration, bitrate: bitrate,
                       attempts: Self.specifications(codec: configuration.codec,
                                                     lowLatency: lowLatencyRateControl),
-                      lowLatencyRateControl: lowLatencyRateControl, maxInFlight: maxInFlight,
+                      lowLatencyRateControl: lowLatencyRateControl, minFrameQP: minFrameQP,
+                      maxInFlight: maxInFlight,
                       outputQueue: outputQueue, log: log, onPersistentFailure: onPersistentFailure)
     }
 
@@ -262,6 +265,7 @@ final class VideoEncoder {
                  bitrate: Int?,
                  attempts: [[CFString: Any]],
                  lowLatencyRateControl: Bool,
+                 minFrameQP: Int? = nil,
                  maxInFlight: Int,
                  outputQueue: DispatchQueue,
                  log: @escaping (String) -> Void,
@@ -269,7 +273,8 @@ final class VideoEncoder {
         let made = try Self.makeSession(for: configuration,
                                         bitrate: bitrate ?? configuration.bitrate,
                                         attempts: attempts,
-                                        lowLatency: lowLatencyRateControl, log: log)
+                                        lowLatency: lowLatencyRateControl,
+                                        minFrameQP: minFrameQP, log: log)
         self.configuration = configuration
         self.rateControl = made.rateControl
         self.maxInFlight = max(1, maxInFlight)
@@ -552,7 +557,7 @@ final class VideoEncoder {
     // MARK: - Session creation
 
     private static func makeSession(for configuration: VideoStreamConfiguration, bitrate: Int,
-                                    attempts: [[CFString: Any]], lowLatency: Bool,
+                                    attempts: [[CFString: Any]], lowLatency: Bool, minFrameQP: Int?,
                                     log: (String) -> Void) throws -> (session: VTCompressionSession, rateControl: RateControl) {
         var created: VTCompressionSession?
         var status = noErr
@@ -585,6 +590,10 @@ final class VideoEncoder {
         }
         for property in properties(for: configuration, bitrate: bitrate) {
             VTSessionSetProperty(session, key: property.key, value: property.value)
+        }
+        if let minFrameQP {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+                                 value: minFrameQP as CFNumber)
         }
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
         if prepareStatus != noErr, configuration.codec == VideoStreamConfiguration.hevcCodec {

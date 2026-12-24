@@ -158,6 +158,19 @@ final class VideoEncoderTests: XCTestCase {
         ])
     }
 
+    func testTheQuantizerFloorReachesTheSession() throws {
+        try requireHardwareEncoder()
+        let encoder = try VideoEncoder(configuration: configuration(VideoStreamConfiguration.hevcCodec),
+                                       lowLatencyRateControl: false, minFrameQP: 10,
+                                       outputQueue: output, log: { _ in })
+        defer { encoder.invalidate() }
+        var value: CFTypeRef?
+        XCTAssertEqual(VTSessionCopyProperty(encoder.sessionForTesting,
+                                             key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+                                             allocator: nil, valueOut: &value), noErr)
+        XCTAssertEqual(value as? Int, 10)
+    }
+
     func testAnEncoderMadeByTheSecondSpecificationEncodes() throws {
         try requireHardwareEncoder()
         let encoder = try VideoEncoder(configuration: configuration(),

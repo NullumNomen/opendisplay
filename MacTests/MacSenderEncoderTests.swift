@@ -415,6 +415,16 @@ final class MacSenderEncoderTests: XCTestCase {
         XCTAssertEqual(logged.lines(withPrefix: "encoder ready"), [])
     }
 
+    func testOnlyFullResolutionHEVCPrefersEncoderSpeed() {
+        func configuration(_ codec: String) -> VideoStreamConfiguration {
+            VideoStreamConfiguration(codec: codec, encodedSize: PixelSize(width: 2732, height: 2048),
+                                     bitrate: 18_000_000, framesPerSecond: 60)
+        }
+        XCTAssertTrue(MacSender.prefersEncoderSpeed(configuration("hevc"), quality: .best))
+        XCTAssertFalse(MacSender.prefersEncoderSpeed(configuration("hevc"), quality: .balanced))
+        XCTAssertFalse(MacSender.prefersEncoderSpeed(configuration("h264"), quality: .best))
+    }
+
     func testTheEncoderReadyLine() {
         let pixel = VideoStreamConfiguration(codec: VideoStreamConfiguration.hevcCodec,
                                              encodedSize: PixelSize(width: 1080, height: 2424),
