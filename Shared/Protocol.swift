@@ -87,3 +87,14 @@ struct VideoCapability: Codable, Equatable {
         self.maxPixelsPerSecond = maxPixelsPerSecond
     }
 }
+
+/// Bonjour service types a receiver can advertise.
+enum ServiceType {
+    static let standard = "_opensidecar._tcp"
+    /// Used by a receiver running inside a host app (LiveContainer). iOS
+    /// checks advertised types against the host's Info.plist, which knows
+    /// nothing of OpenDisplay but lists this one. Such a record carries
+    /// `marker` in its TXT record, which tells it from a real RDP server.
+    static let hosted = "_rdp._tcp"
+    static let marker = "opendisplay"
+}

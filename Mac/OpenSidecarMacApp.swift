@@ -232,6 +232,10 @@ final class SenderController: ObservableObject {
     var running: Bool { !sessions.isEmpty }
 
     private var browser: NWBrowser?
+    private var hostedBrowser: NWBrowser?
+    private var hostedBrowserRestart: Task<Void, Never>?
+    private var standardResults: [NWBrowser.Result] = []
+    private var hostedResults: [NWBrowser.Result] = []
     /// Local Network access is off for this app. macOS has no API to ask,
     /// but a browse it blocks waits with a policy-denied error.
     @Published private(set) var localNetworkDenied = false
@@ -320,6 +324,7 @@ final class SenderController: ObservableObject {
 
     init() {
         startBrowsing()
+        startBrowsingHosted()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
             self?.usbmuxDevices = devices
             self?.wiredDevicesChanged()
@@ -338,7 +343,7 @@ final class SenderController: ObservableObject {
 
     private func startBrowsing() {
         // TXT records carry the receiver's install id (new receivers).
-        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_opensidecar._tcp", domain: nil), using: .tcp)
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: ServiceType.standard, domain: nil), using: .tcp)
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             DispatchQueue.main.async {
                 guard let self, let browser, self.browser === browser else { return }
@@ -348,17 +353,55 @@ final class SenderController: ObservableObject {
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.discovered = Array(results)
-                self.logDiscoveredReceivers()
-                self.endSessionsWhoseServiceVanished()
-                self.openToConnectPolicy.receiversVisible(Set(results.compactMap(self.txtID(of:))))
-                self.autoConnect()
-                self.connectNewlyCabled()
-                self.connectOpened()
+                self.standardResults = Array(results)
+                self.receiversChanged()
             }
         }
         browser.start(queue: .main)
         self.browser = browser
+    }
+
+    /// Receivers running inside a host app advertise under another type, see
+    /// ServiceType.hosted. Only marked records count.
+    private func startBrowsingHosted() {
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: ServiceType.hosted, domain: nil), using: .tcp)
+        browser.stateUpdateHandler = { [weak self] state in
+            guard case .failed(let error) = state else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                Log.info("WiFi discovery (hosted): failed (\(error)), restarting in 30s")
+                self.hostedBrowser?.cancel()
+                self.hostedBrowserRestart?.cancel()
+                self.hostedBrowserRestart = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { return }
+                    self?.startBrowsingHosted()
+                }
+            }
+        }
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            let marked = results.filter {
+                guard case .bonjour(let txt) = $0.metadata else { return false }
+                return txt[ServiceType.marker] != nil
+            }
+            DispatchQueue.main.async {
+                guard let self, Set(self.hostedResults) != marked else { return }
+                self.hostedResults = Array(marked)
+                self.receiversChanged()
+            }
+        }
+        browser.start(queue: .main)
+        hostedBrowser = browser
+    }
+
+    private func receiversChanged() {
+        discovered = standardResults + hostedResults
+        logDiscoveredReceivers()
+        endSessionsWhoseServiceVanished()
+        openToConnectPolicy.receiversVisible(Set(discovered.compactMap(txtID(of:))))
+        autoConnect()
+        connectNewlyCabled()
+        connectOpened()
     }
 
     /// A browse that fails or is blocked shows no devices and logged nothing

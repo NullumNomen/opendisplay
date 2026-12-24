@@ -301,11 +301,18 @@ final class StreamReceiver: ObservableObject {
         return fresh
     }()
 
+    private var inputDiagnostics: [String: Any] = [:]   // on `queue`
+
+    /// LiveContainer sets this for its guests. The listener also switches when
+    /// iOS refuses the standard type, whatever the host.
+    private var advertisesAsHosted = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
+
     private var advertisedService: NWListener.Service {
         var txt = NWTXTRecord()
+        if advertisesAsHosted { txt[ServiceType.marker] = "1" }
         txt["id"] = Self.installID
         txt["pv"] = String(WireProtocol.version)   // issue #132
-        return NWListener.Service(name: serviceName, type: "_opensidecar._tcp",
+        return NWListener.Service(name: serviceName, type: advertisesAsHosted ? ServiceType.hosted : ServiceType.standard,
                                   domain: nil, txtRecord: txt)
     }
 
@@ -700,7 +707,10 @@ final class StreamReceiver: ObservableObject {
             case .ready:
                 self.listenerHealthy = true
                 self.setStatus("Ready to connect")
+            case .waiting(let error) where self.switchToHostedType(after: error):
+                self.restartListener()
             case .failed(let error):
+                _ = self.switchToHostedType(after: error)
                 Log.info("listener failed: \(error) — restarting in 1s")
                 self.listenerHealthy = false
                 self.setStatus("Listener failed — restarting…")
@@ -712,6 +722,17 @@ final class StreamReceiver: ObservableObject {
         }
         listener?.start(queue: queue)
         startCursorListener()
+    }
+
+    /// iOS refuses a service type the running app's Info.plist does not list
+    /// (`NoAuth`). Returns whether that is what happened and the other type is
+    /// worth a try.
+    private func switchToHostedType(after error: NWError) -> Bool {
+        guard !advertisesAsHosted, case .dns(let code) = error,
+              code == DNSServiceErrorType(kDNSServiceErr_NoAuth) else { return false }
+        Log.info("listener: \(ServiceType.standard) refused — advertising as \(ServiceType.hosted)")
+        advertisesAsHosted = true
+        return true
     }
 
     /// Make `conn` the session: replace any existing connection and reset
@@ -1223,6 +1244,11 @@ final class StreamReceiver: ObservableObject {
                      "dx": input.dx, "dy": input.dy, "mod": input.mod])
     }
 
+    /// How the system treats the pointer and the window, for the sender's log.
+    func setInputDiagnostics(_ state: [String: Any]) {
+        queue.async { self.inputDiagnostics = state }
+    }
+
     func resetHardwareInput() {
         guard macSupportsHardwareInput else { return }
         sendControl(["type": WireMessage.hardwareReset])
@@ -1575,7 +1601,7 @@ final class StreamReceiver: ObservableObject {
             statsReportCounter += 1
             if statsReportCounter >= 5 {
                 statsReportCounter = 0
-                sendControl([
+                var report: [String: Any] = [
                     "type": "stats",
                     "transport": transport,
                     "fps": fps,
@@ -1600,7 +1626,9 @@ final class StreamReceiver: ObservableObject {
                     "int95": percentile(frameIntervals, 0.95).rounded(),
                     "hitch": stats.hitches,
                     "codec": stats.codec,
-                ])
+                ]
+                report.merge(inputDiagnostics) { own, _ in own }
+                sendControl(report)
                 e2eWindow.removeAll(keepingCapacity: true)
                 encodeWindow.removeAll(keepingCapacity: true)
                 decodeWindow.removeAll(keepingCapacity: true)

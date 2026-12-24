@@ -35,6 +35,32 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
             && hardwareReceiver?.macSupportsHardwareInput == true
     }
 
+    /// Whether the system really holds the pointer. It refuses the lock for a
+    /// scene it does not treat as full screen (windowed apps, LiveContainer).
+    private var pointerLocked: Bool {
+        window?.windowScene?.pointerLockState?.isLocked == true
+    }
+
+    /// Relative motion is right only while the pointer is locked. Unlocked, the
+    /// iPad's own pointer keeps moving underneath: sending deltas lets it drift
+    /// away from the Mac's cursor until it hits an iPad edge (Dock, menu bar)
+    /// in the middle of the picture. Its absolute position keeps the two on
+    /// top of each other.
+    private var relativeActive: Bool {
+        hardwareReceiver?.macSupportsRelativePointer == true && pointerLocked
+    }
+
+    private func reportInputState() {
+        guard let scene = window?.windowScene, let window else { return }
+        var state: [String: Any] = [
+            "ptrLock": pointerLocked, "mice": mice.count, "keyFocus": isFirstResponder,
+            "win": "\(Int(window.bounds.width))x\(Int(window.bounds.height))",
+            "scr": "\(Int(scene.screen.bounds.width))x\(Int(scene.screen.bounds.height))",
+            "os": UIDevice.current.systemVersion]
+        if #available(iOS 16.0, *) { state["fullScreen"] = scene.isFullScreen }
+        hardwareReceiver?.setInputDiagnostics(state)
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
@@ -57,7 +83,9 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
             forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            Log.info("relative pointer: system lock=\(self.window?.windowScene?.pointerLockState?.isLocked == true)")
+            Log.info("relative pointer: system lock=\(self.pointerLocked)")
+            self.lastHoverPoint = nil
+            self.reportInputState()
         })
         for name in [NSNotification.Name.GCMouseDidConnect, .GCMouseDidDisconnect] {
             mouseObservers.append(NotificationCenter.default.addObserver(
@@ -189,7 +217,8 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
                 }
                 self.updatePointerLock(force: true)
                 if !self.isFirstResponder { self.becomeFirstResponder() }
-                let locked = self.window?.windowScene?.pointerLockState?.isLocked == true
+                let locked = self.pointerLocked
+                self.reportInputState()
                 let ready = "responder=\(self.isFirstResponder), rawMouse=\(!self.mice.isEmpty), pointerLocked=\(locked)"
                 if ready != self.lastReadyState {
                     self.lastReadyState = ready
@@ -268,7 +297,18 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
         guard let touch = touches.first(where: { $0.type == .indirectPointer }) else { return false }
         guard inputRequested else { return true }
         guard hardwareReceiver?.macSupportsHardwareInput == true else { return false }
-        if hardwareReceiver?.macSupportsRelativePointer == true {
+        if !relativeActive, !mice.isEmpty {
+            // GCMouse still owns the buttons (they click at the Mac's cursor);
+            // a drag is reported here, not to the hover recognizer.
+            if phase != "cancelled", canForward,
+               let point = normalizeHardwarePoint?(touch.location(in: self)) {
+                hardwareReceiver?.sendHardwarePointer(.init(
+                    phase: .moved, x: point.x, y: point.y, button: 1, clicks: 1,
+                    mod: keyboardMapping.modifiers(UInt(event?.modifierFlags.rawValue ?? 0))))
+            }
+            return true
+        }
+        if relativeActive {
             // Raw GCMouse owns buttons when present. UIKit remains a relative
             // fallback on devices whose trackpad is not exposed through it.
             guard mice.isEmpty, canForward,
@@ -302,7 +342,7 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
 
     @objc private func hovered(_ gesture: UIHoverGestureRecognizer) {
         guard canForward else { return }
-        if hardwareReceiver?.macSupportsRelativePointer == true {
+        if relativeActive {
             guard mice.isEmpty else { return }
             let point = gesture.location(in: self)
             if gesture.state == .changed, let previous = lastHoverPoint {
@@ -331,7 +371,7 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
         default: return
         }
         if phase == .began {
-            if hardwareReceiver?.macSupportsRelativePointer != true,
+            if !relativeActive,
                let point = normalizeHardwarePoint?(gesture.location(in: self)) {
                 hardwareReceiver?.sendHardwarePointer(.init(
                     phase: .moved, x: point.x, y: point.y, button: 1,
@@ -381,6 +421,7 @@ class HardwareInputCaptureView: UIView, UIPointerInteractionDelegate {
                 guard let delta = TrackpadTuning.pointer(x: Double(x), y: Double(y),
                     speed: self.savedSpeed("trackpadPointerSpeed", default: TrackpadTuning.defaultPointerSpeed)) else { return }
                 self.movementSinceClick += hypot(delta.dx, delta.dy)
+                guard self.relativeActive else { return }
                 self.hardwareReceiver?.sendRelativePointer(.init(
                     phase: .moved, dx: delta.dx, dy: delta.dy,
                     button: 1, clicks: 1, mod: self.keyboardMapping.modifiers(self.currentModifiers)))
