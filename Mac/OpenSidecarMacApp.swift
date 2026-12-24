@@ -239,6 +239,10 @@ final class SenderController: ObservableObject {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
     }
 
+    @Published var highFrameRate = UserDefaults.standard.bool(forKey: "highFrameRate") {
+        didSet { UserDefaults.standard.set(highFrameRate, forKey: "highFrameRate") }
+    }
+
     var running: Bool { !sessions.isEmpty }
 
     private var browser: NWBrowser?
@@ -934,7 +938,8 @@ final class SenderController: ObservableObject {
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
-                               awaitingWake: awaitingWake, followsLinkSpeed: awayFromHere)
+                               awaitingWake: awaitingWake, followsLinkSpeed: awayFromHere,
+                               highFrameRate: highFrameRate)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -1334,6 +1339,14 @@ struct ContentView: View {
                     }
                     .onChange(of: controller.quality) { controller.restartAll() }
                     Text(controller.quality.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("120 fps (experimental)", isOn: $controller.highFrameRate)
+                        .onChange(of: controller.highFrameRate) { controller.restartAll() }
+                    Text("For a receiver with a 120 Hz screen on this network. Uses more power and bandwidth.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

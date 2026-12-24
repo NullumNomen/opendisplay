@@ -52,6 +52,18 @@ struct VideoStreamConfiguration: Equatable {
     static let h264Codec = "h264"
     static let hevcCodec = "hevc"
     static let defaultFramesPerSecond = 60
+    /// Experimental. Not 90: that is shown unevenly on a 120 Hz panel.
+    static let highFramesPerSecond = 120
+
+    /// 120 only for a receiver that shows and decodes it.
+    static func framesPerSecond(highRequested: Bool, displayMaxFrameRate: Int?,
+                                receiverCapabilities: [VideoCapability]?) -> Int {
+        guard highRequested, let shown = displayMaxFrameRate, shown >= highFramesPerSecond,
+              receiverCapabilities?.contains(where: {
+                  $0.codec.lowercased() == hevcCodec && ($0.maxFrameRate ?? 0) >= highFramesPerSecond
+              }) == true else { return defaultFramesPerSecond }
+        return highFramesPerSecond
+    }
     // H.264 High@L5.2 MaxFS and MaxMBPS. Keeping these as codec constraints,
     // rather than a model/display special case, is what makes 5K and future
     // receiver sizes follow the same selection path.
@@ -223,18 +235,21 @@ struct VideoStreamConfiguration: Equatable {
                               legacyCeiling: PixelSize? = nil,
                               receiverCapabilities: [VideoCapability]? = nil,
                               displayMaxFrameRate: Int? = nil,
-                              presentable: PixelSize? = nil) throws -> Self {
+                              presentable: PixelSize? = nil,
+                              requestedFramesPerSecond: Int = defaultFramesPerSecond) throws -> Self {
         let fromCanvas = try make(source: canvas, quality: quality, codec: codec,
                                   legacyCeiling: legacyCeiling,
                                   receiverCapabilities: receiverCapabilities,
                                   displayMaxFrameRate: displayMaxFrameRate,
-                                  presentable: presentable)
+                                  presentable: presentable,
+                                  requestedFramesPerSecond: requestedFramesPerSecond)
         guard panel != canvas,
               let fromPanel = try? make(source: panel, quality: quality, codec: codec,
                                         legacyCeiling: legacyCeiling,
                                         receiverCapabilities: receiverCapabilities,
                                         displayMaxFrameRate: displayMaxFrameRate,
-                                        presentable: presentable),
+                                        presentable: presentable,
+                                        requestedFramesPerSecond: requestedFramesPerSecond),
               fromPanel.encodedSize.width <= canvas.width,
               fromPanel.encodedSize.height <= canvas.height,
               fromPanel.encodedSize.width * fromPanel.encodedSize.height

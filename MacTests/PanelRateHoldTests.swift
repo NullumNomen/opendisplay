@@ -186,6 +186,16 @@ final class PanelRateHoldTests: XCTestCase {
         XCTAssertFalse(hold.isHolding)
     }
 
+    func testAFastStreamGetsALinkOnAnIPadForAsLongAsItLasts() {
+        let hold = makeHold(isPhone: false)
+        hold.panelRate = 120
+        hold.streamRate = 120
+        XCTAssertTrue(hold.isHolding)
+        hold.streamRate = 60
+        XCTAssertFalse(hold.isHolding)
+        XCTAssertFalse(PanelRateHold.wantsLink(panelRate: 60, isPhone: false, streamRate: 120))
+    }
+
     func testA60HzScreenNeverGetsALink() {
         let hold = makeHold()
         hold.panelRate = 60

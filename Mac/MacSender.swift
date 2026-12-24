@@ -401,6 +401,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     #endif
     /// Bitrate the encoder was configured with; refinement restores it.
     private var baseBitrate = 0
+    /// The user asked for 120 fps; the receiver has a say too.
+    private let highFrameRate: Bool
+    private func requestedFramesPerSecond(for info: PhoneInfo) -> Int {
+        VideoStreamConfiguration.framesPerSecond(highRequested: highFrameRate && !followsLinkSpeed,
+                                                 displayMaxFrameRate: info.displayMaxFrameRate,
+                                                 receiverCapabilities: info.videoCaps)
+    }
     /// The path leaves the local network: adapt the bitrate, see LinkRate.
     private let followsLinkSpeed: Bool
     private var linkRate: LinkRate?          // under linkRateLock: the encoder is set up off `queue`
@@ -417,7 +424,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
          identityOffset: UInt32 = 0, awaitingWake: Bool = false,
-         followsLinkSpeed: Bool = false) {
+         followsLinkSpeed: Bool = false, highFrameRate: Bool = false) {
+        self.highFrameRate = highFrameRate
         self.followsLinkSpeed = followsLinkSpeed
         self.transport = transport
         self.endpointName = name
@@ -717,6 +725,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func setupExtend(_ info: PhoneInfo) async throws {
         let facts = info.facts
+        let refreshRate = requestedFramesPerSecond(for: info)
         Log.info("phone hello: " + (info.panel?.facts != nil
             ? "panel \(facts.pixelsWide)x\(facts.pixelsHigh) @\(facts.scale)"
                 + (facts.pointsWide.map { " points \($0)x\(facts.pointsHigh ?? 0)" } ?? "")
@@ -805,6 +814,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                           scale: bootstrapCanvas.scale,
                                           descriptorMaxPixelsPerAxis: canvasPlan.descriptorMaxPixelsPerAxis,
                                           sizeInMillimeters: mm,
+                                          refreshRate: refreshRate,
                                           serialNum: serial &+ totalOffset,
                                           productID: 0x4F53 &+ totalOffset,
                                           restoreOrigin: restoreOrigin,
@@ -1348,7 +1358,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     legacyCeiling: legacyCeiling,
                     receiverCapabilities: info.videoCaps,
                     displayMaxFrameRate: info.displayMaxFrameRate,
-                    presentable: presentable)
+                    presentable: presentable,
+                    requestedFramesPerSecond: requestedFramesPerSecond(for: info))
                 : try VideoStreamConfiguration.make(
                     source: source,
                     quality: quality,
@@ -1372,7 +1383,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // Ask for 120 even though the virtual display is 60Hz: requesting
         // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
         // hair early (beat frequency) — measured ~51fps instead of 60.
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(2 * max(60, selected.framesPerSecond)))
         // 420v matches the encoder's native input — skips a BGRA→YUV conversion
         // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
         config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
@@ -2910,7 +2921,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 configuration: configuration, bitrate: bitrate,
                 lowLatencyRateControl: lowLatency,
                 minFrameQP: speedFirst && !lowLatency ? Self.speedFirstMinQP : nil,
-                maxInFlight: maxPendingEncodes,
+                // One frame takes longer than the 8.3 ms between two at 120.
+                maxInFlight: configuration.framesPerSecond > 60 ? max(2, maxPendingEncodes) : maxPendingEncodes,
                 outputQueue: queue,
                 onPersistentFailure: { [weak self] failing in self?.handlePersistentFailure(of: failing) })
         } catch {

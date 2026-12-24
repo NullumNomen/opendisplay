@@ -70,6 +70,8 @@ final class StreamReceiver: ObservableObject {
     @Published var fps = 0
     @Published var connected = false
     @Published var videoSize = CGSize.zero   // for touch coordinate mapping
+    /// What the sender announced; 0 before it did.
+    @Published private(set) var streamFramesPerSecond = 0
     @Published var perf = PerfStats()
     // Compatibility signal from the connected Mac (issue #132). Nil = no signal.
     // Merged into the update gate by ReceiverScreen.
@@ -929,6 +931,9 @@ final class StreamReceiver: ObservableObject {
             let height = obj["height"] as? Int ?? 0
             let fps = obj["framesPerSecond"] as? Int ?? 0
             Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps")
+            DispatchQueue.main.async {
+                if self.streamFramesPerSecond != fps { self.streamFramesPerSecond = fps }
+            }
         case WireMessage.power:
             let action = (obj["action"] as? String).flatMap(PowerAction.init(rawValue:))
             guard let action, powerActions.contains(action),

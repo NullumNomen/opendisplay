@@ -26,7 +26,8 @@ protocol PanelRateTimer: AnyObject {
 /// one. Nothing is drawn in its callback. The link exists while all of this
 /// holds, and is invalidated the moment any of it stops:
 /// - the device is an iPhone (measured on an iPhone 15 Pro; a ProMotion iPad
-///   stays as it was until one has been measured),
+///   stays as it was until one has been measured), or the stream itself is
+///   faster than 60 fps, of which iOS would otherwise show every other frame,
 /// - the video view is in a window (it is built when a stream starts showing
 ///   and removed on disconnect),
 /// - that window's screen refreshes faster than 60 Hz,
@@ -57,8 +58,8 @@ final class PanelRateHold {
     /// screen gets no link: there is nothing faster to ask for.
     static let fastestOrdinaryPanelRate = 62
 
-    static func wantsLink(panelRate: Int, isPhone: Bool) -> Bool {
-        isPhone && panelRate > fastestOrdinaryPanelRate
+    static func wantsLink(panelRate: Int, isPhone: Bool, streamRate: Int = 0) -> Bool {
+        (isPhone || streamRate > fastestOrdinaryPanelRate) && panelRate > fastestOrdinaryPanelRate
     }
 
     /// Two frames no further apart than this are motion (7 fps and up).
@@ -83,6 +84,11 @@ final class PanelRateHold {
     /// while it is on none. Cheap to set again with the same value.
     var panelRate = 0 {
         didSet { if panelRate != oldValue { reconcile() } }
+    }
+
+    /// Frames per second the sender announced.
+    var streamRate = 0 {
+        didSet { if streamRate != oldValue { reconcile() } }
     }
 
     private(set) var isForeground = true
@@ -177,7 +183,7 @@ final class PanelRateHold {
     /// made when there is none and only dropped by invalidating it.
     private func reconcile() {
         let wanted = isForeground && !isLowPowerMode
-            && Self.wantsLink(panelRate: panelRate, isPhone: isPhone)
+            && Self.wantsLink(panelRate: panelRate, isPhone: isPhone, streamRate: streamRate)
         if wanted, link == nil {
             link = makeLink()
             setWaitingForMotion(true)

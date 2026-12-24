@@ -741,7 +741,7 @@ final class ReceiverModel: ObservableObject {
             maxEncodeWide: nil, maxEncodeHigh: nil,
             hevc: decodesHEVC
                 ? VideoCapability(codec: "hevc", maxWidth: longSide, maxHeight: longSide,
-                                  maxFrameRate: 60)
+                                  maxFrameRate: max(60, displayMaxFrameRate))
                 : nil)
         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
                           displayMaxFrameRate: displayMaxFrameRate,
@@ -1076,6 +1076,7 @@ struct VideoLayerView: UIViewRepresentable {
         /// change (an iPhone Duo's fold, an external display), and that
         /// relayouts, so layoutSubviews reports it too.
         private func updatePanelRate() {
+            panelRateHold?.streamRate = receiver?.streamFramesPerSecond ?? 0
             panelRateHold?.panelRate = window?.windowScene?.screen.maximumFramesPerSecond ?? 0
         }
 

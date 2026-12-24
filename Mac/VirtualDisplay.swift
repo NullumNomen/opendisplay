@@ -23,6 +23,7 @@ final class VirtualDisplay {
     var pixelsWide: Int { pointsWide * scale }
     var pixelsHigh: Int { pointsHigh * scale }
 
+    private let refreshRate: Int
     private var originRestore: OriginRestore
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
@@ -42,12 +43,14 @@ final class VirtualDisplay {
     /// caller can persist user drags.
     init?(name: String, pointsWide: Int, pointsHigh: Int, scale: Int = 2,
           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
+          refreshRate: Int = 60,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
           restoreOrigin: CGPoint? = nil,
           onOriginChange: ((CGPoint, CGSize) -> Void)? = nil) {
         self.pointsWide = pointsWide
         self.pointsHigh = pointsHigh
         self.scale = scale < 2 ? 1 : 2
+        self.refreshRate = refreshRate
         // Reserve the longer orientation on both axes. The fixed headroom also
         // covers later receiver scaling changes (for example Larger Text to
         // More Space) without destroying and recreating the virtual display.
@@ -79,13 +82,13 @@ final class VirtualDisplay {
         settings = CGVirtualDisplaySettings()
         settings.hiDPI = self.scale == 2 ? 1 : 0
         settings.modes = [
-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
+            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: CGFloat(refreshRate))
         ]
         guard display.apply(settings) else {
             Log.info("CGVirtualDisplay applySettings FAILED")
             return nil
         }
-        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x")
+        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x \(refreshRate) Hz")
 
         // macOS defaults the new display to its 1x mode AND can restore a
         // stale saved mode for this serial asynchronously, seconds after the
@@ -136,7 +139,7 @@ final class VirtualDisplay {
         let newSettings = CGVirtualDisplaySettings()
         newSettings.hiDPI = scale == 2 ? 1 : 0
         newSettings.modes = [
-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
+            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: CGFloat(refreshRate))
         ]
         // The enforcement tick must not run between the new mode and its
         // placement: it would re-apply the old origin target, or report
@@ -222,12 +225,13 @@ final class VirtualDisplay {
         guard Date() >= hidpiRetryAfter else { return true }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(display.displayID, opts) as? [CGDisplayMode],
-              let hidpi = modes.first(where: {
+              let hidpi = modes.filter({
                   // Width AND height: a stale saved mode can share one axis.
                   $0.width == pointsWide && $0.height == pointsHigh
                       && $0.pixelWidth == pointsWide * scale
                       && $0.pixelHeight == pointsHigh * scale
-              }) else {
+              // The size decides; a refresh rate macOS does not offer is no reason to go without.
+              }).min(by: { abs($0.refreshRate - Double(refreshRate)) < abs($1.refreshRate - Double(refreshRate)) }) else {
             if recover {
                 // Same back-off as a refusal: a mode list that stays without
                 // our @2x entry would otherwise be re-applied and logged every
@@ -249,7 +253,8 @@ final class VirtualDisplay {
         }
         if let current = CGDisplayCopyDisplayMode(display.displayID),
            current.width == hidpi.width, current.height == hidpi.height,
-           current.pixelWidth == hidpi.pixelWidth, current.pixelHeight == hidpi.pixelHeight {
+           current.pixelWidth == hidpi.pixelWidth, current.pixelHeight == hidpi.pixelHeight,
+           abs(current.refreshRate - hidpi.refreshRate) < 1 {
             hidpiRefusals = 0   // WindowServer may have restored it for us
             return true
         }
@@ -259,7 +264,7 @@ final class VirtualDisplay {
         let err = CGCompleteDisplayConfiguration(config, .permanently)
         if err == .success {
             hidpiRefusals = 0
-            Log.info("display mode (re)selected: \(hidpi.width)x\(hidpi.height)@\(scale)x (result 0)")
+            Log.info("display mode (re)selected: \(hidpi.width)x\(hidpi.height)@\(scale)x \(Int(hidpi.refreshRate)) Hz (result 0)")
             return true
         }
         hidpiRefusals += 1
