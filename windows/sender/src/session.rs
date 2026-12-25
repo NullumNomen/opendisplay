@@ -35,6 +35,8 @@ use crate::video::{self, EncoderConfig, Video};
 /// are never dropped after encoding (that would break P-frame references);
 /// a slow link lowers the capture rate instead.
 const MAX_VIDEO_IN_FLIGHT: usize = 2;
+/// How often the encoder is asked for a picture it is working on.
+const ENCODER_POLL: Duration = Duration::from_micros(500);
 
 #[derive(Clone)]
 pub struct Options {
@@ -749,7 +751,42 @@ fn pipeline_loop(
             .earliest()
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
-        if video.grab(wait.as_millis().min(50) as u32)? {
+        // Outputs come on their own time: look often while one is due.
+        let busy = video.pending() > 0;
+        if busy {
+            std::thread::sleep(ENCODER_POLL);
+        }
+        for e in video.encoded()? {
+            if e.idr {
+                owed = None;
+            }
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            frames += 1;
+            if events
+                .send(Event::Encoded {
+                    annexb: e.annexb,
+                    idr: e.idr,
+                    cap_ms: e.stamp,
+                    black: false,
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        if video.wants_keyframe() && owed.is_none() {
+            owed = Some(Instant::now());
+            forced = None;
+        }
+        if window.elapsed() >= Duration::from_secs(2) {
+            let _ = events.send(Event::PipelineFps(
+                frames as f64 / window.elapsed().as_secs_f64(),
+            ));
+            frames = 0;
+            window = Instant::now();
+        }
+        let wait = if busy { 0 } else { wait.as_millis().min(50) };
+        if video.grab(wait as u32)? {
             dirty = true;
             cap_ms = wall_ms();
         }
@@ -767,9 +804,11 @@ fn pipeline_loop(
             return Err(anyhow::anyhow!("no keyframe within {KEYFRAME_TIMEOUT:?}")
                 .context(EncoderTrouble(cfg.video)));
         }
-        // While one is owed the held image is submitted again each frame.
+        // While one is owed the held image is submitted again, each time the
+        // encoder has nothing left to give.
         let now = Instant::now();
-        if !(dirty || owed.is_some()) || now < schedule.earliest() {
+        let again = owed.is_some() && !busy;
+        if !(dirty || again) || now < schedule.earliest() || !video.can_encode() {
             continue;
         }
         if in_flight.load(Ordering::Relaxed) >= MAX_VIDEO_IN_FLIGHT || advice.hold() {
@@ -791,36 +830,7 @@ fn pipeline_loop(
         }
         dirty = false;
         schedule.took(now);
-        let out = video.encode(idr)?;
-        if video.wants_keyframe() && owed.is_none() {
-            owed = Some(Instant::now());
-            forced = None;
-        }
-        for e in out {
-            if e.idr {
-                owed = None;
-            }
-            in_flight.fetch_add(1, Ordering::Relaxed);
-            frames += 1;
-            if events
-                .send(Event::Encoded {
-                    annexb: e.annexb,
-                    idr: e.idr,
-                    cap_ms,
-                    black: false,
-                })
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-        if window.elapsed() >= Duration::from_secs(2) {
-            let _ = events.send(Event::PipelineFps(
-                frames as f64 / window.elapsed().as_secs_f64(),
-            ));
-            frames = 0;
-            window = Instant::now();
-        }
+        video.encode(idr, cap_ms)?;
     }
     Ok(())
 }
@@ -1348,8 +1358,10 @@ fn connection(
                     .and_then(Injector::due_in)
                     .unwrap_or(Duration::MAX),
             );
+        let got = rx.recv_timeout(timeout);
+        // After the wait: it stamps `snd` and answers pings.
         let now = clock.now();
-        pending = match rx.recv_timeout(timeout) {
+        pending = match got {
             Ok(Event::Bytes(b)) => session.handle(now, SenderEvent::Bytes(&b)),
             Ok(Event::Display { plan, result }) => {
                 if let Some(h) = display_job.take() {

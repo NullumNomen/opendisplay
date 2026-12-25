@@ -160,6 +160,7 @@ Right-click the icon for the menu:
 | Icon stays grey | Open the OpenDisplay app on the device and keep it in front. For Wi-Fi: same network, and on the iPad allow *Settings > Privacy & Security > Local Network > OpenDisplay*. When Windows asks whether OpenDisplay may use the network, allow it. |
 | Icon is amber and the iPad mirrors | Run `od-sender install-driver` again. It also repairs the virtual screen if it got stuck. |
 | The iPad disconnects every second or two | Another computer or a second copy of OpenDisplay is connected to the same iPad. Only one can use it at a time. |
+| Nothing is shown, and the log says *DuplicateOutput1 ... 0x80070005* | Windows had turned the displays off. On a PC that is always on, set *Settings > System > Power > Turn off my screen* to *Never*. |
 | USB not found | Install the **Apple Devices** app (Microsoft Store), unlock the iPad, and tap *Trust* if it asks. |
 | Anything else | Turn on **Write log file** in the menu, reproduce the problem, then **Open log file** and include it, with the output of `od-sender doctor`, in a [Windows beta report](https://github.com/peetzweg/opendisplay/issues/new?template=windows-beta.yml). |
 
@@ -313,7 +314,7 @@ tray menu, or `--display DISPLAYn` (`od-sender monitors` lists the names).
 checks every frame against the wire rules a receiver relies on (PROTOCOL.md
 §5.1: 4-byte start codes, SPS and PPS in front of every keyframe, none on
 other frames, a keyframe first); it fails if any frame breaks them, and says
-how many frames per second the encoder managed. For HEVC at an iPad Pro's
+how many frames per second the encoder managed, and how long each took. For HEVC at an iPad Pro's
 size: `od-sender probe --hevc --fps 120 --width 2732 --height 2048 --out probe.h265`.
 
 ### How it works

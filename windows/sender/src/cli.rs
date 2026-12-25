@@ -3,8 +3,8 @@
 use annexb::Codec;
 use od_windows_sender::app::{self, RunConfig, SingleInstance};
 use od_windows_sender::{
-    adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, session, tailscale,
-    usbmux,
+    adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, rate, session,
+    tailscale, usbmux,
 };
 
 use std::io::Write;
@@ -457,22 +457,24 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
     let (mut n, mut bytes, mut idrs) = (0u32, 0usize, 0u32);
     // Frames that break PROTOCOL.md §5.1, checked as a receiver would.
     let (mut emitted, mut bad, mut dropped) = (0u32, 0u32, 0u32);
-    let mut spent = Duration::ZERO;
-    let start = Instant::now();
-    while n < frames {
+    // Several pictures in the encoder at a time, as a session has them.
+    let overlap = rate::overlap(fps);
+    let interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let (mut inside, mut most) = (Duration::ZERO, 0);
+    let opened = Instant::now();
+    while !cap.have_frame {
         cap.grab(20)?;
-        if !cap.have_frame {
-            if start.elapsed() > Duration::from_secs(5) {
-                bail!("no desktop image within 5 s");
-            }
-            continue;
+        if opened.elapsed() > Duration::from_secs(5) {
+            bail!("no desktop image within 5 s");
         }
-        let nv12 = conv.convert(&cap.frame)?;
-        // An IDR first and every 30 frames, to exercise forced keyframes.
-        let began = Instant::now();
-        let encoded = enc.encode(&nv12, n % 30 == 0)?;
-        spent += began.elapsed();
-        for e in encoded {
+    }
+    let start = Instant::now();
+    let mut due = start;
+    loop {
+        for e in enc.collect()? {
+            inside += start
+                .elapsed()
+                .saturating_sub(Duration::from_secs_f64(e.stamp));
             let mut problems = annexb::problems(cfg.video, &e.annexb);
             if emitted == 0 && !e.idr {
                 problems.push("is the first frame but not a keyframe");
@@ -490,20 +492,31 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
         }
         // Outputs the live path drops (and answers with a keyframe).
         dropped += enc.take_wants_keyframe() as u32;
-        n += 1;
-        std::thread::sleep(Duration::from_millis(16));
+        let pending = enc.pending();
+        most = most.max(pending);
+        if n >= frames && pending == 0 {
+            break;
+        }
+        let room = pending == 0 || (pending < overlap && enc.can_take());
+        if n < frames && room && Instant::now() >= due {
+            cap.grab(0)?;
+            let nv12 = conv.convert(&cap.frame)?;
+            // An IDR first and every 30 frames, to exercise forced keyframes.
+            enc.submit(&nv12, n % 30 == 0, start.elapsed().as_secs_f64())?;
+            n += 1;
+            due = (due + interval).max(Instant::now() - interval);
+        } else {
+            std::thread::sleep(Duration::from_micros(500));
+        }
     }
+    let took = start.elapsed().as_secs_f64();
+    println!("wrote {out}: {n} frames, {idrs} IDR, {bytes} bytes in {took:.2}s");
     println!(
-        "wrote {out}: {n} frames, {idrs} IDR, {bytes} bytes in {:.2}s",
-        start.elapsed().as_secs_f64()
-    );
-    println!(
-        "{} {}x{}: {:.1} ms a frame on average, about {:.0} fps at most",
+        "{} {width}x{height}: {:.0} of {fps} fps, {:.1} ms from the image to its frame, up to \
+         {most} in the encoder at a time",
         cfg.video,
-        width,
-        height,
-        spent.as_secs_f64() * 1000.0 / n as f64,
-        n as f64 / spent.as_secs_f64().max(1e-6)
+        emitted as f64 / took,
+        inside.as_secs_f64() * 1000.0 / emitted.max(1) as f64,
     );
     if dropped > 0 {
         println!("{dropped} outputs could not be made to follow PROTOCOL.md §5.1 and were dropped");

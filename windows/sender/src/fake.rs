@@ -30,6 +30,10 @@ pub struct Script {
     /// The next this many `encode` calls return nothing (an asynchronous
     /// encoder that holds its output back).
     pub withhold: AtomicU32,
+    /// The desktop changes all the time.
+    pub moving: AtomicBool,
+    /// How long the encoder works on a picture; it takes several at once.
+    pub encoder_ms: AtomicU32,
     /// Forced keyframes come out as P-frames (the encoder ignores the force).
     pub ignore_force: AtomicBool,
     /// `black_keyframe` fails.
@@ -57,6 +61,8 @@ pub static SCRIPT: Script = Script {
     grab_fails: AtomicBool::new(false),
     no_image: AtomicBool::new(false),
     withhold: AtomicU32::new(0),
+    moving: AtomicBool::new(false),
+    encoder_ms: AtomicU32::new(0),
     ignore_force: AtomicBool::new(false),
     black_fails: AtomicBool::new(false),
     frame_bytes: AtomicUsize::new(0),
@@ -82,6 +88,7 @@ impl Script {
             &self.hevc_fails,
             &self.grab_fails,
             &self.no_image,
+            &self.moving,
             &self.ignore_force,
             &self.black_fails,
         ] {
@@ -91,6 +98,7 @@ impl Script {
         *tcp_info::COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.hz.store(60, SeqCst);
         self.withhold.store(0, SeqCst);
+        self.encoder_ms.store(0, SeqCst);
         for n in [
             &self.frame_bytes,
             &self.opens,
@@ -325,6 +333,8 @@ pub mod video {
         pub fps: u32,
         /// Encodes since the last keyframe came out (a P-frame needs one).
         started: bool,
+        /// In the encoder: when it is done, and what comes out.
+        working: std::collections::VecDeque<(std::time::Instant, Encoded)>,
     }
 
     impl Video {
@@ -340,16 +350,17 @@ pub mod video {
             Ok(Self {
                 fps: cfg.fps,
                 started: false,
+                working: Default::default(),
             })
         }
 
-        /// A static desktop: nothing new after the first image.
+        /// A static desktop has nothing new after the first image.
         pub fn grab(&mut self, timeout_ms: u32) -> Result<bool> {
             std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(5).into()));
             if SCRIPT.grab_fails.load(SeqCst) {
                 bail!("AcquireNextFrame: access lost");
             }
-            Ok(false)
+            Ok(SCRIPT.moving.load(SeqCst))
         }
 
         pub fn have_frame(&self) -> bool {
@@ -364,20 +375,39 @@ pub mod video {
             false
         }
 
-        pub fn encode(&mut self, idr: bool) -> Result<Vec<Encoded>> {
+        pub fn can_encode(&mut self) -> bool {
+            self.working.len() < crate::rate::overlap(self.fps)
+        }
+
+        pub fn pending(&mut self) -> usize {
+            self.working.len()
+        }
+
+        pub fn encoded(&mut self) -> Result<Vec<Encoded>> {
+            let now = std::time::Instant::now();
+            let done = self.working.iter().take_while(|(at, _)| *at <= now).count();
+            Ok(self.working.drain(..done).map(|(_, e)| e).collect())
+        }
+
+        pub fn encode(&mut self, idr: bool, stamp: f64) -> Result<()> {
             SCRIPT.encodes.fetch_add(1, SeqCst);
             if take(&SCRIPT.withhold) {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let keyframe = (idr && !SCRIPT.ignore_force.load(SeqCst)) || !self.started;
             self.started = true;
             let (i, p) = clip();
             let mut annexb = if keyframe { i.clone() } else { p.clone() };
             annexb.resize(annexb.len().max(SCRIPT.frame_bytes.load(SeqCst)), 0);
-            Ok(vec![Encoded {
+            let takes = std::time::Duration::from_millis(SCRIPT.encoder_ms.load(SeqCst).into());
+            let picture = Encoded {
                 annexb,
                 idr: keyframe,
-            }])
+                stamp,
+            };
+            self.working
+                .push_back((std::time::Instant::now() + takes, picture));
+            Ok(())
         }
     }
 
@@ -392,6 +422,13 @@ pub mod video {
         }
         let mut annexb = clip().0.clone();
         annexb.extend_from_slice(BLACK_MARK);
-        Ok((cfg.fps, vec![Encoded { annexb, idr: true }]))
+        Ok((
+            cfg.fps,
+            vec![Encoded {
+                annexb,
+                idr: true,
+                stamp: 0.0,
+            }],
+        ))
     }
 }

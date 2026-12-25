@@ -129,7 +129,11 @@ pub fn doctor() {
         }
         match encoder::hardware_encoder_names(Codec::Hevc, luid) {
             none if none.is_empty() => println!("  {name}: no HEVC, so 60 fps at most"),
-            hevc => println!("  {name}: HEVC, up to 120 fps: {}", hevc.join(", ")),
+            hevc => println!(
+                "  {name}: {} (HEVC: more than 60 fps, as far as this GPU keeps up; `od-sender probe \
+                 --hevc --fps 120` measures it)",
+                hevc.join(", ")
+            ),
         }
     }
 

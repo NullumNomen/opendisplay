@@ -4,6 +4,7 @@
 //! (H.264 only) when no hardware MFT works. Output is Annex B with 4-byte start codes and
 //! the parameter sets on every IDR, one access unit per call, no B-frames, IDRs on demand.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,10 @@ use crate::capture::{Gpu, create_device, other_adapters};
 
 /// How many NV12 surfaces the converter rotates through, so the encoder can
 /// still be reading one while the next is written.
-const RING: usize = 4;
+const RING: usize = crate::rate::MAX_OVERLAP + 1;
+
+/// How long an encoder may take for a picture before it counts as held back.
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// COM (MTA) and Media Foundation on the calling thread, shut down again
 /// when dropped (as in the receiver's `mf.rs`). Each must be balanced on the
@@ -315,6 +319,13 @@ pub struct Encoder {
     assembler: Assembler,
     /// An output was dropped (see `Assembler`): a keyframe is needed.
     wants_keyframe: bool,
+    /// ... and none came since.
+    broken: bool,
+    /// The pictures in the encoder, oldest first: stamp, and since when.
+    given: VecDeque<(f64, Instant)>,
+    /// The latest picture's stamp.
+    stamp: f64,
+    ready: Vec<Encoded>,
 }
 
 fn set_codec(codec: &ICodecAPI, api: &GUID, v: VARIANT, what: &str) {
@@ -418,10 +429,14 @@ fn hardware_encoders(codec: Codec, luid: LUID) -> Vec<(String, IMFActivate)> {
 /// The names of the hardware encoders for `codec` on the adapter `luid`,
 /// best first.
 pub fn hardware_encoder_names(codec: Codec, luid: LUID) -> Vec<String> {
-    hardware_encoders(codec, luid)
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect()
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in hardware_encoders(codec, luid) {
+        // Intel registers the same encoder twice.
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The software encoder's frame-rate cap: it costs whole CPU cores, and at
@@ -800,6 +815,10 @@ impl Encoder {
             frame_index: 0,
             assembler: Assembler::new(cfg.video),
             wants_keyframe: false,
+            broken: false,
+            given: VecDeque::new(),
+            stamp: 0.0,
+            ready: Vec::new(),
         })
     }
 
@@ -888,9 +907,27 @@ impl Encoder {
         }
     }
 
-    /// Encode one NV12 picture; returns the access unit(s) the encoder
-    /// produced for it (normally exactly one).
-    pub fn encode(&mut self, nv12: &ID3D11Texture2D, force_idr: bool) -> Result<Vec<Encoded>> {
+    /// Whether the encoder takes another picture now without waiting.
+    pub fn can_take(&self) -> bool {
+        self.events.is_none() || self.need_input > 0
+    }
+
+    /// Pictures given whose output is not out yet. One that does not come
+    /// for long is not counted: some encoders hold it until the next.
+    pub fn pending(&mut self) -> usize {
+        if self
+            .given
+            .front()
+            .is_some_and(|(_, at)| at.elapsed() >= OUTPUT_TIMEOUT)
+        {
+            self.given.clear();
+        }
+        self.given.len()
+    }
+
+    /// Give the encoder one NV12 picture, waiting for a free input if need
+    /// be. `stamp` comes back on its access unit, from `collect`.
+    pub fn submit(&mut self, nv12: &ID3D11Texture2D, force_idr: bool, stamp: f64) -> Result<()> {
         if force_idr && let Some(c) = &self.codec {
             set_codec(
                 c,
@@ -905,50 +942,52 @@ impl Encoder {
                 let _ = sample.SetUINT32(&MFSampleExtension_VideoEncodePictureType, 2);
             }
         }
-        let mut out = Vec::new();
-        if self.events.is_none() {
-            unsafe {
-                self.mft
-                    .ProcessInput(0, &sample, 0)
-                    .context("ProcessInput")?
-            };
-            self.drain_sync(&mut out)?;
-            return Ok(out);
-        }
-
-        // Async MFT: wait for an input slot, submit, then wait for the output.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut submitted = false;
-        loop {
-            if submitted && !out.is_empty() {
-                // Collect anything else already queued, without waiting.
-                self.pump_events(false, &mut out)?;
-                return Ok(out);
-            }
-            if !submitted && self.need_input > 0 {
-                unsafe {
-                    self.mft
-                        .ProcessInput(0, &sample, 0)
-                        .context("ProcessInput")?
-                };
-                self.need_input -= 1;
-                submitted = true;
-                continue;
-            }
+        let deadline = Instant::now() + OUTPUT_TIMEOUT;
+        while !self.can_take() {
             if Instant::now() > deadline {
-                if submitted {
-                    return Ok(out); // arrives with the next frame
-                }
                 bail!("encoder never asked for input");
             }
-            if !self.pump_events(true, &mut out)? {
+            if !self.pump_events()? {
                 std::thread::sleep(Duration::from_micros(500));
             }
         }
+        unsafe {
+            self.mft
+                .ProcessInput(0, &sample, 0)
+                .context("ProcessInput")?
+        };
+        self.need_input = self.need_input.saturating_sub(1);
+        self.stamp = stamp;
+        self.given.push_back((stamp, Instant::now()));
+        if self.events.is_none() {
+            self.drain_sync()?;
+        }
+        Ok(())
     }
 
-    /// Handle queued async events; returns whether any were handled.
-    fn pump_events(&mut self, stop_on_output: bool, out: &mut Vec<Encoded>) -> Result<bool> {
+    /// The access units that are out by now.
+    pub fn collect(&mut self) -> Result<Vec<Encoded>> {
+        if self.events.is_some() {
+            self.pump_events()?;
+        }
+        Ok(std::mem::take(&mut self.ready))
+    }
+
+    /// Encode one NV12 picture and wait for its access unit (normally
+    /// exactly one; none if the encoder holds it until the next picture).
+    pub fn encode(&mut self, nv12: &ID3D11Texture2D, force_idr: bool) -> Result<Vec<Encoded>> {
+        self.submit(nv12, force_idr, 0.0)?;
+        loop {
+            let out = self.collect()?;
+            if !out.is_empty() || self.pending() == 0 {
+                return Ok(out);
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+
+    /// Handle queued async events; returns whether there were any.
+    fn pump_events(&mut self) -> Result<bool> {
         let events = self.events.clone().unwrap();
         let mut any = false;
         loop {
@@ -962,12 +1001,7 @@ impl Encoder {
             if ty == METransformNeedInput.0 {
                 self.need_input += 1;
             } else if ty == METransformHaveOutput.0 {
-                if let Some(e) = self.process_output()? {
-                    out.push(e);
-                }
-                if stop_on_output {
-                    return Ok(true);
-                }
+                self.process_output()?;
             } else if ty == MEError.0 {
                 let status = unsafe { event.GetStatus()? };
                 bail!("encoder error event: {status:?}");
@@ -975,11 +1009,10 @@ impl Encoder {
         }
     }
 
-    fn drain_sync(&mut self, out: &mut Vec<Encoded>) -> Result<()> {
+    fn drain_sync(&mut self) -> Result<()> {
         loop {
             match self.process_output() {
-                Ok(Some(e)) => out.push(e),
-                Ok(None) => continue, // stream change handled; try again
+                Ok(()) => continue,
                 Err(e) => {
                     let need_more = e
                         .downcast_ref::<windows::core::Error>()
@@ -990,8 +1023,9 @@ impl Encoder {
         }
     }
 
-    /// One ProcessOutput call. `Ok(None)` after a format renegotiation.
-    fn process_output(&mut self) -> Result<Option<Encoded>> {
+    /// One ProcessOutput call: an access unit for `ready`, one that is
+    /// dropped, or a format renegotiation.
+    fn process_output(&mut self) -> Result<()> {
         unsafe {
             let sample = if self.provides_samples {
                 None
@@ -1016,7 +1050,7 @@ impl Encoder {
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                     let t = self.mft.GetOutputAvailableType(0, 0)?;
                     self.mft.SetOutputType(0, &t, 0)?;
-                    return Ok(None);
+                    return Ok(());
                 }
                 return Err(anyhow!(e));
             }
@@ -1027,15 +1061,22 @@ impl Encoder {
             buffer.Lock(&mut ptr, None, Some(&mut len))?;
             let raw = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             buffer.Unlock()?;
+            let stamp = self.given.pop_front().map_or(self.stamp, |(s, _)| s);
             let mft = &self.mft;
             match self.assembler.push(&raw, || sequence_header(mft)) {
-                Ok(au) => Ok(Some(au)),
+                // Pictures behind a dropped one refer to it.
+                Ok(au) if self.broken && !au.idr => {}
+                Ok(au) => {
+                    self.broken = false;
+                    self.ready.push(Encoded { stamp, ..au });
+                }
                 Err(why) => {
                     debug!("dropped an encoder output: {why}");
                     self.wants_keyframe = true;
-                    Ok(None)
+                    self.broken = true;
                 }
             }
+            Ok(())
         }
     }
 }

@@ -83,6 +83,8 @@ impl Codec {
 pub struct Encoded {
     pub annexb: Vec<u8>,
     pub idr: bool,
+    /// When its picture was captured, as the encoder was told.
+    pub stamp: f64,
 }
 
 /// What breaks §5.1 in the access unit `au`; empty when it conforms.
@@ -227,7 +229,11 @@ fn join<'a>(nals: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
 fn checked(codec: Codec, annexb: Vec<u8>, idr: bool) -> Result<Encoded, &'static str> {
     match problems(codec, &annexb).first() {
         Some(p) => Err(p),
-        None => Ok(Encoded { annexb, idr }),
+        None => Ok(Encoded {
+            annexb,
+            idr,
+            stamp: 0.0,
+        }),
     }
 }
 

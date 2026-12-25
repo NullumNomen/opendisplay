@@ -929,6 +929,33 @@ fn hevc_at_120_fps_where_both_ends_can() {
 }
 
 #[test]
+fn a_slow_encoder_that_overlaps_keeps_up_with_120_fps() {
+    let (l, addr) = listen();
+    let sender = Sender::start_with(at(addr), |_| {
+        SCRIPT.hevc.store(true, SeqCst);
+        SCRIPT.hz.store(120, SeqCst);
+        SCRIPT.moving.store(true, SeqCst);
+        // Two frames' time: one by one this is 58 fps.
+        SCRIPT.encoder_ms.store(17, SeqCst);
+    });
+    let mut rx = Rx::accept(&l, fast_hello(), Duration::from_secs(3)).expect("a dial");
+    rx.pump(500);
+    let (before, start) = (rx.frames(), Instant::now());
+    rx.pump(2000);
+    let fps = (rx.frames() - before) as f64 / start.elapsed().as_secs_f64();
+    assert!((85.0..125.0).contains(&fps), "{fps:.0} fps");
+    // Sent after it was captured and encoded, and stamped so.
+    let spent = rx.actions.iter().filter_map(|a| match a {
+        ReceiverAction::Video(v) => Some(v.sent_local_ms? - v.captured_local_ms?),
+        _ => None,
+    });
+    let spent: Vec<f64> = spent.collect();
+    assert!(spent.len() > 50, "{} stamped frames", spent.len());
+    assert!(spent.iter().all(|&ms| ms >= 16.0), "{spent:?}");
+    sender.finish().unwrap();
+}
+
+#[test]
 fn an_hevc_encoder_that_fails_gives_way_to_h264_for_good() {
     let (l, addr) = listen();
     let sender = Sender::start_with(at(addr), |_| {

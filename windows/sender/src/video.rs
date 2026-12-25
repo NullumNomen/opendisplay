@@ -13,6 +13,7 @@ use crate::annexb::{Codec, Encoded, EncoderTrouble};
 use crate::capture::{self, Capturer, Gpu, Grab};
 use crate::encoder::{Converter, Encoder, hardware_encoder_names};
 pub use crate::encoder::{EncoderConfig, SOFTWARE_MAX_FPS};
+use crate::rate::overlap;
 
 pub struct Video {
     cap: Capturer,
@@ -69,12 +70,30 @@ impl Video {
         self.cap.have_frame
     }
 
-    /// Encode the latest image; the access units the encoder gave back.
-    pub fn encode(&mut self, idr: bool) -> Result<Vec<Encoded>> {
+    /// Whether the encoder has room for another image.
+    pub fn can_encode(&mut self) -> bool {
+        match self.enc.pending() {
+            0 => true, // `encode` waits for the encoder's first request
+            n => n < overlap(self.fps) && self.enc.can_take(),
+        }
+    }
+
+    /// Images in the encoder that `encoded` will give.
+    pub fn pending(&mut self) -> usize {
+        self.enc.pending()
+    }
+
+    /// Give the latest image to the encoder. `stamp` comes back with it.
+    pub fn encode(&mut self, idr: bool, stamp: f64) -> Result<()> {
         let nv12 = self.conv.convert(&self.cap.frame)?;
         self.enc
-            .encode(&nv12, idr)
+            .submit(&nv12, idr, stamp)
             .context(EncoderTrouble(self.codec))
+    }
+
+    /// The access units that are out by now.
+    pub fn encoded(&mut self) -> Result<Vec<Encoded>> {
+        self.enc.collect().context(EncoderTrouble(self.codec))
     }
 
     /// Spend `bitrate` from the next frame on.
