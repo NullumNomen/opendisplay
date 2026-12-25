@@ -293,6 +293,8 @@ a restart undoes it; the previous main screen is written to
 `%APPDATA%\OpenDisplay\main-screen.json` first; and a second, idle
 `od-sender`/`OpenDisplay` process puts it back if the sender is killed. Windows
 allows no such change while it is locked; it is then made after the unlock.
+A virtual monitor that you made the main or the only screen in Settings is
+yours: OpenDisplay streams it and leaves it there.
 
 `--display DISPLAYn` streams a specific monitor as it is. Add `--resize true`
 to switch it to the receiver's size for the session.

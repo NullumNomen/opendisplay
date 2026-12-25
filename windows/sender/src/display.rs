@@ -571,13 +571,9 @@ pub fn detach(device_name: &str) -> Result<()> {
 /// where windows get lost; and a session that finds its monitor there
 /// already does not take it off when it ends.
 pub fn detach_idle() {
-    // Of a run that was killed, or chosen in Settings: the main screen
-    // first. The only screen of a PC stays the main one, and stays.
-    if monitors()
-        .iter()
-        .any(|m| m.primary && is_ours(&m.device_path))
-        || main_screen::borrowed()
-    {
+    // Of a run that was killed: the main screen first. One that the user
+    // made the main screen in Settings, or a PC's only one, stays.
+    if main_screen::borrowed() {
         info!("the main screen was left on a virtual monitor; putting it back");
         if let Err(e) = main_screen::restore() {
             tracing::warn!("{e:#}");

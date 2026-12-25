@@ -217,7 +217,7 @@ impl Claims {
     pub fn leave(&self, screens: &impl Screens) {
         let _changing = self.changing();
         self.leaving.store(true, Ordering::Relaxed);
-        if self.main().is_some()
+        if screens.main_is_borrowed()
             && let Err(e) = screens.restore_main()
         {
             warn!("putting the main screen back: {e:#}");
@@ -511,9 +511,9 @@ impl<S: Screens> VirtualMonitor<S> {
     }
 
     /// Before a change Windows keeps: no monitor of ours is the main screen
-    /// on this app's account.
+    /// on this app's account. One the user made that in Settings stays it.
     fn step_down(&self) -> Result<()> {
-        if self.claims.main().is_none() && !self.screens.main_is_borrowed() {
+        if !self.screens.main_is_borrowed() {
             return Ok(());
         }
         self.screens
@@ -780,9 +780,10 @@ impl<S: Screens> VirtualMonitor<S> {
     /// under `changing`. An error keeps the target, so the next release (or
     /// session) still does it.
     fn take_down(&mut self, t: &Target) -> Result<()> {
-        let borrowed = self.claims.main().as_ref() == Some(&t.device);
-        if t.attached || borrowed {
-            // Also when the user made it the main screen in Settings.
+        let holds = self.claims.main().as_ref() == Some(&t.device);
+        if t.attached || (holds && self.screens.main_is_borrowed()) {
+            // One that leaves the desktop cannot stay the main screen, also
+            // when the user made it that in Settings meanwhile.
             let main = self
                 .screens
                 .restore_main()
@@ -1855,6 +1856,48 @@ mod tests {
             }
             claims.tidy(&pc);
             assert_eq!(main_screen(&pc), "", "seed {seed}, events {log:?}");
+        }
+    }
+
+    /// A PC whose user made the virtual monitor its main screen for good,
+    /// as the only one or next to others: that is theirs, whatever this app
+    /// is asked for and however it ends.
+    #[test]
+    fn a_main_screen_the_user_chose_for_good_is_left_alone() {
+        for (alone, main, killed) in [
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let pc = FakePc::with(|pc| {
+                pc.owned = vec!["A".into()];
+                pc.mons = vec![("A".into(), mtt("A", 1), "DISPLAY2".into(), true)];
+                (pc.main, pc.kept_main) = (mtt("A", 1), mtt("A", 1));
+                pc.headless = alone;
+            });
+            let claims = Arc::<Claims>::default();
+            let mut v = VirtualMonitor::sharing(pc.clone(), claims.clone(), None).as_main(main);
+            assert!(v.ensure(&MODE).unwrap().primary);
+            // The device asks for another size.
+            v.ensure(&BIG).unwrap();
+            if killed {
+                std::mem::forget(v);
+            } else {
+                claims.leave(&pc);
+                v.release();
+                claims.left(&pc);
+                assert!(!v.unfinished());
+            }
+            claims.tidy(&pc);
+            let pc = pc.0.lock().unwrap();
+            let at = format!("alone {alone}, main {main}, killed {killed}");
+            assert_eq!(pc.main, mtt("A", 1), "{at}");
+            assert_eq!((pc.kept_main.as_str(), pc.moves), (&*pc.main, 0), "{at}");
+            assert!(!pc.note && pc.detached.is_empty(), "{at}");
+            assert!(pc.broken.is_empty(), "{at}: {:?}", pc.broken);
         }
     }
 }
