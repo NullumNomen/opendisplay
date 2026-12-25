@@ -119,6 +119,7 @@ pub fn doctor() {
     if gpus.is_empty() {
         println!("  {}", capture::NO_GPU);
     }
+    let capturable = !gpus.is_empty();
     for (name, luid) in gpus {
         let encoders = encoder::hardware_encoder_names(Codec::H264, luid);
         if encoders.is_empty() {
@@ -136,7 +137,9 @@ pub fn doctor() {
         println!(
             "\nWindows is locked or shows a secure prompt: receivers show black until it is back"
         );
-    } else {
+    } else if capturable {
         println!("\nWindows is unlocked: the desktop can be streamed");
+    } else {
+        println!("\nWindows is unlocked, but without a GPU nothing can be streamed");
     }
 }

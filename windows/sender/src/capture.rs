@@ -126,7 +126,7 @@ pub fn output_gpu(device_name: &str) -> Result<Gpu> {
 
 /// Why nothing can be streamed where Windows draws in software (a server or
 /// a virtual machine, or a GPU whose driver does not run).
-pub const NO_GPU: &str = "no GPU with a graphics driver draws this screen: the sender cannot \
+pub const NO_GPU: &str = "no GPU with a graphics driver for the screen: the sender cannot \
                           capture it, not even with --software-encoder (it needs a Direct3D 11 \
                           video device)";
 
