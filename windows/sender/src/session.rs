@@ -26,6 +26,7 @@ use crate::monitor::{DisplayBackend, Monitor, Rect, looks_virtual};
 use crate::pause::{Pause, Step};
 use crate::redial::{self, UsbGate};
 use crate::size::Sizing;
+use crate::sound::Sound;
 use crate::tcp_info;
 use crate::video::{self, EncoderConfig, Video};
 
@@ -55,6 +56,8 @@ pub struct Options {
     /// Whether to follow the speed of the link to a receiver at this address
     /// (`link`).
     pub follow_link: fn(IpAddr) -> bool,
+    /// Play this PC's sound on a receiver that can.
+    pub sound: bool,
 }
 
 /// A receiver that drops off (cable pulled, Wi-Fi gone) keeps its virtual
@@ -1080,6 +1083,8 @@ fn connection(
     let mut given = 0u64;
     let mut link: Option<Link> = None;
     let mut advice = Arc::new(Advice::fixed(0));
+    // The sound's thread and the port it goes to.
+    let mut sound: Option<(u16, Sound)> = None;
     stream.set_write_timeout(Some(WRITE_STALL))?;
     let (wtx, wrx) = mpsc::channel::<(Vec<u8>, Out)>();
     let mut writer = stream.try_clone()?;
@@ -1204,6 +1209,22 @@ fn connection(
                         h.id.as_deref().unwrap_or("-"),
                         h.pv.unwrap_or(1)
                     );
+                    // Beside the video, so not over the cable (§6.9). A
+                    // repeated hello keeps the flow it has.
+                    let port = h
+                        .audio_port
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0 && opts.sound && !usb);
+                    if port != sound.as_ref().map(|(p, _)| *p) {
+                        drop(sound.take());
+                        if let (Some(port), Some(ip), Ok(local)) = (port, peer, stream.local_addr())
+                        {
+                            match Sound::start(local.ip(), (ip, port).into()) {
+                                Ok(s) => sound = Some((port, s)),
+                                Err(e) => warn!("no sound: {e:#}"),
+                            }
+                        }
+                    }
                     let mut wanted = opts.desktop;
                     if follow {
                         let cap = wanted.max_fps.unwrap_or(link::MAX_FPS);
@@ -1613,6 +1634,7 @@ fn connection(
         let _ = h.join();
     }
     drop(injector);
+    drop(sound);
     drop(wtx);
     let _ = writer_thread.join();
     Ok(outcome)

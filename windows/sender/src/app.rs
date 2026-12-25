@@ -47,6 +47,8 @@ pub struct RunConfig {
     pub sizing: crate::size::Sizing,
     /// The receiver's left Command key is Ctrl (see `hardware::stroke`).
     pub command_is_control: bool,
+    /// Play this PC's sound on a receiver that can.
+    pub sound: bool,
 }
 
 impl Default for RunConfig {
@@ -69,6 +71,7 @@ impl Default for RunConfig {
             cable: None,
             sizing: Default::default(),
             command_is_control: true,
+            sound: true,
         }
     }
 }
@@ -163,6 +166,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
             sizing: cfg.sizing,
             command_is_control: cfg.command_is_control,
             follow_link: crate::link::leaves_the_lan,
+            sound: cfg.sound,
         },
         stop,
     );

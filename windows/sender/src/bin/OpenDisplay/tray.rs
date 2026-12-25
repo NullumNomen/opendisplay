@@ -63,6 +63,7 @@ const ID_RECONNECT: usize = 35;
 /// Pick a receiver: ID_RECEIVER + index into `RECEIVER_CHOICES`.
 const ID_RECEIVER: usize = 200;
 const ID_COMMAND_KEY: usize = 38;
+const ID_SOUND: usize = 39;
 const ID_QUIT: usize = 99;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -261,6 +262,8 @@ pub(crate) struct Settings {
     /// The left Command key of a device's keyboard is the Windows key, not
     /// Ctrl.
     command_is_windows_key: bool,
+    /// Keep this PC's sound off the devices.
+    no_sound: bool,
     pub(crate) log_file: bool,
 }
 
@@ -339,6 +342,7 @@ impl Settings {
             screen: self.slots.get(&dial.key).copied(),
             sizing: self.sizing(&dial.key),
             command_is_control: !self.command_is_windows_key,
+            sound: !self.no_sound,
             display: match self.display {
                 // Strict: without a virtual monitor nothing is streamed, never
                 // the main screen in its place.
@@ -1273,6 +1277,12 @@ impl Ui {
             );
             add(
                 menu,
+                MF_STRING | check(!self.settings.no_sound),
+                ID_SOUND,
+                "&Play this PC's sound on the device",
+            );
+            add(
+                menu,
                 MF_STRING | check(autostart_enabled()),
                 ID_AUTOSTART,
                 "&Start with Windows",
@@ -1379,6 +1389,10 @@ impl Ui {
             ID_REAL_SIZE if driver::EXTEND => {
                 s.real_size = !s.real_size;
                 self.chose_size();
+                self.apply();
+            }
+            ID_SOUND => {
+                s.no_sound = !s.no_sound;
                 self.apply();
             }
             ID_COMMAND_KEY => {

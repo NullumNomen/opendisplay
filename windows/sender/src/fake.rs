@@ -183,6 +183,29 @@ pub mod display {
     }
 }
 
+pub mod sound {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    /// Where sound goes now.
+    pub static PLAYING_TO: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+    pub struct Sound;
+
+    impl Sound {
+        pub fn start(_: IpAddr, to: SocketAddr) -> anyhow::Result<Self> {
+            *PLAYING_TO.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
+            Ok(Self)
+        }
+    }
+
+    impl Drop for Sound {
+        fn drop(&mut self) {
+            *PLAYING_TO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
 pub mod tcp_info {
     use super::*;
     use crate::link::Counters;

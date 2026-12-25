@@ -71,6 +71,9 @@ pub struct RunArgs {
     /// this the left one is Ctrl, so Command-C copies.
     #[arg(long)]
     pub command_is_windows_key: bool,
+    /// Do not play this PC's sound on the receiver.
+    #[arg(long)]
+    pub no_sound: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     pub duration: Option<f64>,

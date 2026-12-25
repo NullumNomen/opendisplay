@@ -151,6 +151,7 @@ impl Sender {
             sizing: Default::default(),
             command_is_control: true,
             follow_link: crate::link::leaves_the_lan,
+            sound: true,
         };
         tweak(&mut opts);
         let (s, d) = (stop.clone(), displays.clone());
@@ -598,6 +599,31 @@ fn a_slow_link_beyond_the_lan_lowers_the_bitrate_and_a_lan_does_not() {
             assert_eq!(then, first);
         }
         sender.finish().unwrap();
+    }
+}
+
+#[test]
+fn sound_goes_to_a_receiver_that_plays_it_while_it_is_connected() {
+    use crate::fake::sound::PLAYING_TO;
+    let playing = || *PLAYING_TO.lock().unwrap();
+    for (port, wanted, plays) in [
+        (Some(9002), true, true),
+        (Some(9002), false, false),
+        (None, true, false),
+        (Some(70_000), true, false),
+    ] {
+        let (l, addr) = listen();
+        let sender = Sender::start_with(at(addr), |o| o.sound = wanted);
+        let hello = Hello {
+            audio_port: port,
+            ..hello("A")
+        };
+        let mut rx = Rx::accept(&l, hello, Duration::from_secs(3)).expect("a dial");
+        rx.pump(300);
+        let to = plays.then(|| SocketAddr::new(addr.ip(), 9002));
+        assert_eq!(playing(), to, "port {port:?}, wanted {wanted}");
+        sender.finish().unwrap();
+        assert_eq!(playing(), None);
     }
 }
 

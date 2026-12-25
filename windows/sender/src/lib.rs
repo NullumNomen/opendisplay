@@ -37,6 +37,7 @@ pub mod adb;
 pub mod annexb;
 #[cfg(windows)]
 pub mod app;
+pub mod audio;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
@@ -67,6 +68,8 @@ pub mod redial;
 #[cfg(any(windows, test))]
 pub mod session;
 pub mod size;
+#[cfg(windows)]
+pub mod sound;
 pub mod tailscale;
 #[cfg(windows)]
 pub mod tcp_info;
@@ -78,4 +81,4 @@ pub mod video;
 #[cfg(all(test, not(windows)))]
 mod fake;
 #[cfg(all(test, not(windows)))]
-use fake::{console, cursor, display, input, tcp_info, video};
+use fake::{console, cursor, display, input, sound, tcp_info, video};
