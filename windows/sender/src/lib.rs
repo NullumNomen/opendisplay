@@ -55,6 +55,7 @@ pub mod doctor;
 pub mod driver;
 #[cfg(windows)]
 pub mod encoder;
+pub mod gpu_priority;
 pub mod hardware;
 #[cfg(windows)]
 pub mod input;
@@ -76,6 +77,7 @@ pub mod sound;
 pub mod tailscale;
 #[cfg(windows)]
 pub mod tcp_info;
+pub mod timing;
 pub mod usbmux;
 #[cfg(windows)]
 pub mod video;

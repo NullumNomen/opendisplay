@@ -314,12 +314,13 @@ tray menu, or `--display DISPLAYn` (`od-sender monitors` lists the names).
 | `--max-fps <n>` | cap the frame rate below the receiver's panel rate |
 | `--bitrate <Mbit/s>` | override the bitrate (default from resolution: 6–40 Mbit/s on Wi-Fi, 8–80 on USB) |
 | `--software-encoder` | use Microsoft's CPU H.264 encoder instead of the GPU |
-| `--log debug` | verbose logs; receiver telemetry is logged as `PHONE-STATS` |
+| `--log debug` | verbose logs; receiver telemetry is logged as `PHONE-STATS`, and every 2 s where the time went (see below) |
 | `--battery-saver` | 30 fps cap, 40% lower bitrate, fastest encoder preset, slower cursor polling |
 | `--command-is-windows-key` | the left Command key of the receiver's keyboard is the Windows key, not Ctrl |
 | `--no-sound` | do not play this PC's sound on the receiver |
 | `--no-hevc` | H.264 at up to 60 fps |
 | `--main-screen` | the device's screen is the main screen while it is connected (Extend) |
+| `--normal-gpu-priority` | do not put this program's GPU work ahead of other programs': to compare, or if they suffer from it (also for `probe`) |
 | `--for <seconds>` | stop after a while (scripted tests) |
 
 `od-sender probe --display primary --out probe.h264` captures and encodes
@@ -331,6 +332,27 @@ how many frames per second the encoder managed, how long each took, and how larg
 the largest was (`--frame-limit <KB>` limits it, as a session over Tailscale does). For HEVC at an iPad Pro's
 size: `od-sender probe --hevc --fps 120 --width 2732 --height 2048 --out probe.h265`.
 
+#### Where the time goes
+
+`od-sender probe`, and a session with `--log debug` every 2 s, say how long
+each step took, as median/95th percentile in ms (the numbers here are made up):
+
+```
+timing of 96 frames, ms (p50/p95): capture 1.2/3.0, waiting 0.4/9.1, conversion 5.0/8.8, encoder 13.1/17.9, image to frame 19.0/31.2
+```
+
+- **capture**: from the desktop's change to its image being here.
+- **waiting**: until it is given to the GPU, because the next frame's time has
+  not come (more with a lower `--max-fps`) or the link or the encoder is busy.
+- **conversion**: until the GPU has scaled it and converted it to NV12. The
+  copy of the desktop image is done by then too, so on a busy GPU it is part
+  of this.
+- **encoder**: until the encoded frame is out, with any wait for the frame
+  before it.
+- **image to frame**: all but the capture.
+
+The GPU is asked about every 0.5 ms, so nothing is more exact than that.
+
 ### How it works
 
 | Layer | Implementation |
@@ -339,6 +361,7 @@ size: `od-sender probe --hevc --fps 120 --width 2732 --height 2048 --out probe.h
 | Desktop/stream sizing | `opendisplay_session::desktop`, shared with the Linux sender (panel facts, H.264 L5.2 limits, `videoCaps`, 300 ms rotation debounce) |
 | Discovery | mDNS `_opensidecar._tcp` (`mdns-sd`); USB via usbmuxd on `127.0.0.1:27015` (Apple Mobile Device Service) |
 | Capture | DXGI Desktop Duplication (pointer excluded, sent as `cursor`/`cursorImg`) |
+| GPU priority | the process's scheduling class high (else above normal, never realtime) and `SetGPUThreadPriority` 7, so that capture, conversion and encoding go ahead of a busy browser; the log says what Windows accepted, and a refusal changes nothing else (`src/gpu_priority.rs`) |
 | Encode | D3D11 video processor (scale, BGRA→NV12, BT.709 limited) → Media Foundation HEVC (Main, `src/plan.rs`) or H.264 hardware MFT (async, D3D11); an HEVC encoder that gives no picture is replaced by H.264 for the run, and that by Microsoft's software MFT; High profile, low-latency, no B-frames, IDR only on demand, parameter sets on every IDR, 4-byte start codes |
 | Flow control | at most 2 encoded frames queued; a slow link lowers the capture rate instead of dropping encoded frames. Beyond the LAN (Tailscale) `src/link.rs` sets the bitrate from what TCP says of the link, and no frame may take more than about 1/16 s of the most it may use |
 | Sound | WASAPI loopback of the default output → Opus, 10 ms packets, UDP to `hello.audioPort` (§6.9) |
@@ -364,7 +387,7 @@ The results are `OpenDisplay.exe` and `od-sender.exe` in
 - The UDP cursor side channel (§6.3) has not been acknowledged by the iPad in
   testing, so cursor positions fall back to TCP, as the spec requires. Over
   Wi-Fi the pointer can then lag behind large frames.
-- Capture, HEVC and H.264 encoding and the receiver's keyboard ran on one real PC (Intel N97) so far, against a test receiver. An iPad Pro's full size reaches about 108 fps there, not 120. Extend to an iPad Pro over Tailscale ran there too. Sound, 120 Hz on the device, `--main-screen` and the frame size limit are untested on a real PC.
+- Capture, HEVC and H.264 encoding and the receiver's keyboard ran on one real PC (Intel N97) so far, against a test receiver. An iPad Pro's full size reaches about 108 fps there, not 120. Extend to an iPad Pro over Tailscale ran there too. Sound, 120 Hz on the device, `--main-screen` and what the GPU priority gains are untested on a real PC.
 - The bundled virtual display driver (MTT VDD 25.7.23) silently creates no monitor beyond ~85 modes, so
   `src/modes.rs` keeps the list at most 84 (one per desktop size at 60 Hz, and 120 Hz ones for iPads Pro), and a
   unit test checks it.

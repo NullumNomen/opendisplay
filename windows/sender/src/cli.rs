@@ -3,8 +3,8 @@
 use annexb::Codec;
 use od_windows_sender::app::{self, RunConfig, SingleInstance};
 use od_windows_sender::{
-    adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, rate, session,
-    tailscale, usbmux,
+    adb, annexb, capture, desktop, discover, display, driver, encoder, gpu_priority, monitor, rate,
+    session, tailscale, usbmux, video,
 };
 
 use std::io::Write;
@@ -123,8 +123,12 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         no_sound,
         no_hevc,
         main_screen,
+        normal_gpu_priority,
         duration,
     } = args;
+    if normal_gpu_priority {
+        gpu_priority::keep_usual();
+    }
     let stop = STOP
         .get_or_init(|| Arc::new(AtomicBool::new(false)))
         .clone();
@@ -328,7 +332,11 @@ fn real_main(cli: Cli) -> Result<()> {
             buffered,
             bitrate,
             frame_limit,
+            normal_gpu_priority,
         } => {
+            if normal_gpu_priority {
+                gpu_priority::keep_usual();
+            }
             let video = if hevc { Codec::Hevc } else { Codec::H264 };
             let cfg = encoder::EncoderConfig {
                 video,
@@ -466,6 +474,8 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
         "capturing {} ({}x{}) with {}",
         monitor.device_name, cap.width, cap.height, enc.name
     );
+    println!("{}", gpu_priority::status());
+    let mut watch = video::Stopwatch::new(&cap.gpu);
     let mut file = std::fs::File::create(out).with_context(|| format!("creating {out}"))?;
     let (mut n, mut bytes, mut idrs) = (0u32, 0usize, 0u32);
     // The largest keyframe, and the largest other frame.
@@ -486,7 +496,9 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
     let start = Instant::now();
     let mut due = start;
     loop {
+        watch.look();
         for e in enc.collect()? {
+            watch.out(e.stamp);
             inside += start
                 .elapsed()
                 .saturating_sub(Duration::from_secs_f64(e.stamp));
@@ -516,10 +528,14 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
         }
         let room = pending == 0 || (pending < overlap && enc.can_take());
         if n < frames && room && Instant::now() >= due {
-            cap.grab(0)?;
+            if matches!(cap.grab(0)?, capture::Grab::New) {
+                watch.image(cap.age());
+            }
+            let (since, stamp) = (Instant::now(), start.elapsed().as_secs_f64());
             let nv12 = conv.convert(&cap.frame)?;
+            watch.converting(since, stamp);
             // An IDR first and every 30 frames, to exercise forced keyframes.
-            enc.submit(&nv12, n % 30 == 0, start.elapsed().as_secs_f64())?;
+            enc.submit(&nv12, n % 30 == 0, stamp)?;
             n += 1;
             due = (due + interval).max(Instant::now() - interval);
         } else {
@@ -540,6 +556,9 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
         largest[0] as f64 / 1e3,
         largest[1] as f64 / 1e3
     );
+    if let Some(timing) = watch.take_report() {
+        println!("{timing}");
+    }
     if dropped > 0 {
         println!("{dropped} outputs could not be made to follow PROTOCOL.md §5.1 and were dropped");
     }

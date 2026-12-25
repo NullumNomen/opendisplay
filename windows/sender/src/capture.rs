@@ -155,6 +155,7 @@ pub fn create_device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
+        crate::gpu_priority::apply(&device);
         let (name, luid, _) = adapter_desc(adapter);
         Ok(Gpu {
             device,
@@ -189,6 +190,9 @@ pub struct Capturer {
     pub have_frame: bool,
     /// New images, and the desktop updates in them.
     pub seen: (u32, u32),
+    /// When the desktop changed to the latest image, on Windows' performance
+    /// counter (0: not known).
+    presented: i64,
 }
 
 fn frame_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
@@ -281,8 +285,26 @@ impl Capturer {
                 rotation,
                 have_frame,
                 seen: (0, 0),
+                presented: 0,
             })
         }
+    }
+
+    /// How long ago the desktop changed to the latest image.
+    pub fn age(&self) -> Option<std::time::Duration> {
+        use windows::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+        let (mut now, mut hz) = (0i64, 0i64);
+        unsafe {
+            QueryPerformanceCounter(&mut now).ok()?;
+            QueryPerformanceFrequency(&mut hz).ok()?;
+        }
+        if self.presented == 0 || hz <= 0 || now < self.presented {
+            return None;
+        }
+        let seconds = (now - self.presented) as f64 / hz as f64;
+        Some(std::time::Duration::from_secs_f64(seconds))
     }
 
     /// Wait up to `timeout_ms` for a new desktop image. An error means the
@@ -308,6 +330,7 @@ impl Capturer {
                 let tex: ID3D11Texture2D = resource.context("no frame resource")?.cast()?;
                 self.gpu.context.CopyResource(&self.frame, &tex);
                 self.have_frame = true;
+                self.presented = info.LastPresentTime;
                 self.seen.0 += 1;
                 self.seen.1 += info.AccumulatedFrames;
                 Ok(Grab::New)

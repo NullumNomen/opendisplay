@@ -808,6 +808,9 @@ fn pipeline_loop(
                 "capture: {frames} frames from {images} images of {updates} desktop updates; \
                  {replaced} images replaced before the encoder took them"
             );
+            if let Some(timing) = video.take_timing() {
+                debug!("{timing}");
+            }
             frames = 0;
             replaced = 0;
             window = Instant::now();

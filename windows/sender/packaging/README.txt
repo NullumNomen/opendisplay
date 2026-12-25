@@ -120,6 +120,10 @@ Troubleshooting
 - The main screen stayed on a device that is gone: it goes back 10 seconds
   after the device leaves, once Windows is unlocked. By hand:
       od-sender.exe virtual-display off
+- It stutters while a browser or a game is busy: OpenDisplay's GPU work goes
+  first where Windows allows it. The log says so ("GPU priority"), and with
+  od-sender.exe run --wait --stay --log debug also how long each step takes.
+  If other programs suffer from it: run --normal-gpu-priority
 - Nothing found on Wi-Fi: OpenDisplay open in the foreground, Local Network
   access allowed on an iPhone or iPad, the PC's network set to Private. Or
   connect directly: od-sender.exe run --to 192.168.1.50

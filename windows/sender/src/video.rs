@@ -2,11 +2,14 @@
 //! conversion -> Media Foundation encoder. The session drives it through this
 //! small surface (tests stand in for it with `fake::video`).
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tracing::{info, warn};
+use windows::Win32::Graphics::Direct3D11::{D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11Query};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 
 use crate::annexb::{Codec, Encoded, EncoderTrouble};
@@ -14,6 +17,7 @@ use crate::capture::{self, Capturer, Gpu, Grab};
 use crate::encoder::{Converter, Encoder, hardware_encoder_names};
 pub use crate::encoder::{EncoderConfig, SOFTWARE_MAX_FPS};
 use crate::rate::overlap;
+use crate::timing::Timings;
 
 pub struct Video {
     cap: Capturer,
@@ -22,6 +26,83 @@ pub struct Video {
     codec: Codec,
     /// The rate the encoder runs at (the software encoder caps it).
     pub fps: u32,
+    /// With a debug log: where the time goes.
+    watch: Option<Stopwatch>,
+}
+
+/// `Timings`, with the GPU asked when it is done with a conversion.
+pub struct Stopwatch {
+    timings: Timings,
+    gpu: Gpu,
+    /// The conversions the GPU works on, oldest first.
+    running: VecDeque<ID3D11Query>,
+    spare: Vec<ID3D11Query>,
+}
+
+impl Stopwatch {
+    pub fn new(gpu: &Gpu) -> Self {
+        Self {
+            timings: Timings::default(),
+            gpu: Gpu {
+                device: gpu.device.clone(),
+                context: gpu.context.clone(),
+                adapter: gpu.adapter.clone(),
+                luid: gpu.luid,
+            },
+            running: VecDeque::new(),
+            spare: Vec::new(),
+        }
+    }
+
+    pub fn image(&mut self, age: Option<Duration>) {
+        self.timings.image(Instant::now(), age);
+    }
+
+    /// The conversion for the frame `stamp` was handed to the GPU, begun at
+    /// `since`. Call it before anything else goes there.
+    pub fn converting(&mut self, since: Instant, stamp: f64) {
+        self.timings.given(since, stamp);
+        let query = self.spare.pop().or_else(|| {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut q = None;
+            unsafe { self.gpu.device.CreateQuery(&desc, Some(&mut q)).ok()? };
+            q
+        });
+        // Without one, this and later frames are only not split up.
+        if let Some(q) = query {
+            unsafe { self.gpu.context.End(&q) };
+            self.running.push_back(q);
+        }
+    }
+
+    /// Ask the GPU. As exact as it is called often.
+    pub fn look(&mut self) {
+        while let Some(q) = self.running.front() {
+            let mut done = windows::core::BOOL(0);
+            let size = size_of_val(&done) as u32;
+            let r = unsafe {
+                self.gpu
+                    .context
+                    .GetData(q, Some((&raw mut done).cast()), size, 0)
+            };
+            if r.is_ok() && !done.as_bool() {
+                return;
+            }
+            self.timings.converted(Instant::now());
+            self.spare.extend(self.running.pop_front());
+        }
+    }
+
+    pub fn out(&mut self, stamp: f64) {
+        self.timings.out(Instant::now(), stamp);
+    }
+
+    pub fn take_report(&mut self) -> Option<String> {
+        self.timings.take_report()
+    }
 }
 
 impl Video {
@@ -50,7 +131,9 @@ impl Video {
             enc.fps,
             cfg.bitrate as f64 / 1e6
         );
+        let watch = tracing::enabled!(tracing::Level::DEBUG).then(|| Stopwatch::new(&cap.gpu));
         Ok(Self {
+            watch,
             fps: enc.fps,
             cap,
             conv,
@@ -62,7 +145,16 @@ impl Video {
     /// Wait up to `timeout_ms` for a new desktop image; whether one came.
     /// An error means the duplication is gone: open a new `Video`.
     pub fn grab(&mut self, timeout_ms: u32) -> Result<bool> {
-        Ok(matches!(self.cap.grab(timeout_ms)?, Grab::New))
+        let new = matches!(self.cap.grab(timeout_ms)?, Grab::New);
+        if new && let Some(w) = &mut self.watch {
+            w.image(self.cap.age());
+        }
+        Ok(new)
+    }
+
+    /// Where the time went since the last call, for the debug log.
+    pub fn take_timing(&mut self) -> Option<String> {
+        self.watch.as_mut()?.take_report()
     }
 
     /// New images since the last call, and the desktop updates they carry:
@@ -91,7 +183,11 @@ impl Video {
 
     /// Give the latest image to the encoder. `stamp` comes back with it.
     pub fn encode(&mut self, idr: bool, stamp: f64) -> Result<()> {
+        let since = Instant::now();
         let nv12 = self.conv.convert(&self.cap.frame)?;
+        if let Some(w) = &mut self.watch {
+            w.converting(since, stamp);
+        }
         self.enc
             .submit(&nv12, idr, stamp)
             .context(EncoderTrouble(self.codec))
@@ -99,7 +195,14 @@ impl Video {
 
     /// The access units that are out by now.
     pub fn encoded(&mut self) -> Result<Vec<Encoded>> {
-        self.enc.collect().context(EncoderTrouble(self.codec))
+        if let Some(w) = &mut self.watch {
+            w.look();
+        }
+        let out = self.enc.collect().context(EncoderTrouble(self.codec))?;
+        if let Some(w) = &mut self.watch {
+            out.iter().for_each(|e| w.out(e.stamp));
+        }
+        Ok(out)
     }
 
     /// Spend `bitrate` from the next frame on.
@@ -180,3 +283,65 @@ fn warn_if_discrete(gpu: &Gpu) {
 
 /// COM and Media Foundation for a thread (see `encoder::Runtime`).
 pub use crate::encoder::Runtime;
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use windows::Win32::Foundation::{HMODULE, LUID};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+    };
+
+    use super::*;
+
+    /// With Windows' software GPU, which every PC has: whatever it says to a
+    /// higher priority, the device works on, and the stopwatch hears from it.
+    #[test]
+    fn the_device_works_on_after_the_priority_and_tells_when_it_is_done() {
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+        }
+        let gpu = Gpu {
+            device: device.unwrap(),
+            context: context.unwrap(),
+            adapter: "WARP".into(),
+            luid: LUID::default(),
+        };
+        crate::gpu_priority::apply(&gpu.device);
+        let status = crate::gpu_priority::status();
+        assert!(status.contains("GPU priority"), "{status}");
+        // Past the test harness, which hides what a passing test prints.
+        let _ = writeln!(std::io::stderr(), "this PC: {status}");
+
+        let mut w = Stopwatch::new(&gpu);
+        for stamp in [1.0, 2.0] {
+            w.image(Some(Duration::from_millis(1)));
+            w.converting(Instant::now(), stamp);
+        }
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !w.running.is_empty() && Instant::now() < give_up {
+            w.look();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((w.running.len(), w.spare.len()), (0, 2));
+        w.out(1.0);
+        w.out(2.0);
+        let text = w.take_report().unwrap();
+        assert!(text.contains("of 2 frames"), "{text}");
+        assert!(!text.contains("without a conversion time"), "{text}");
+    }
+}

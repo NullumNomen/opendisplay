@@ -386,6 +386,10 @@ pub mod video {
             (0, 0)
         }
 
+        pub fn take_timing(&mut self) -> Option<String> {
+            None
+        }
+
         pub fn have_frame(&self) -> bool {
             !SCRIPT.no_image.load(SeqCst)
         }

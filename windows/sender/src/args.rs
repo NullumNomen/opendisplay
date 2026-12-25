@@ -78,6 +78,10 @@ pub struct RunArgs {
     /// use HEVC, at up to 120 fps on the same network.
     #[arg(long)]
     pub no_hevc: bool,
+    /// Do not raise this program's GPU priority: to compare, or if other
+    /// programs suffer from it.
+    #[arg(long)]
+    pub normal_gpu_priority: bool,
     /// Make the device's screen this PC's main screen while it is connected
     /// (with the virtual monitor): the taskbar and new windows are there.
     /// The main screen goes back when the device leaves, and also if this
@@ -197,6 +201,9 @@ pub enum Command {
         /// 140 KB at up to 18 Mbit/s).
         #[arg(long, value_name = "KB")]
         frame_limit: Option<u32>,
+        /// Do not raise this program's GPU priority, to compare.
+        #[arg(long)]
+        normal_gpu_priority: bool,
     },
 }
 
@@ -249,6 +256,21 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::RestoreMainScreen { pid: 42 })
+        ));
+    }
+
+    #[test]
+    fn the_gpu_priority_can_be_left_alone_to_compare() {
+        assert!(!RunArgs::background().normal_gpu_priority);
+        let cli = parse(&["run", "--normal-gpu-priority"]);
+        assert!(matches!(cli.command, Some(Command::Run(r)) if r.normal_gpu_priority));
+        let cli = parse(&["probe", "--normal-gpu-priority"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Probe {
+                normal_gpu_priority: true,
+                ..
+            })
         ));
     }
 
