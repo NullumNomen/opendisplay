@@ -150,6 +150,7 @@ impl Sender {
             grace: Duration::from_millis(800),
             sizing: Default::default(),
             command_is_control: true,
+            follow_link: crate::link::leaves_the_lan,
         };
         tweak(&mut opts);
         let (s, d) = (stop.clone(), displays.clone());
@@ -552,6 +553,52 @@ fn the_receivers_keyboard_and_trackpad_act_here_until_the_lock() {
     rx.pump(300);
     assert_eq!(take_acts(), []);
     sender.finish().unwrap();
+}
+
+#[test]
+fn a_slow_link_beyond_the_lan_lowers_the_bitrate_and_a_lan_does_not() {
+    use crate::fake::tcp_info::COUNTERS;
+    use crate::link::Counters;
+    let stuck = Some(Counters {
+        sent: 1,
+        rtt: Duration::from_millis(50),
+        min_rtt: Duration::from_millis(50),
+    });
+    for beyond in [true, false] {
+        let (l, addr) = listen();
+        let sender = Sender::start_with(at(addr), |o| {
+            o.bitrate = Some(9_000_000);
+            if beyond {
+                o.follow_link = |_| true;
+            }
+        });
+        let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+        rx.pump(400);
+        assert!(rx.keyframes() >= 1);
+        let first = SCRIPT.bitrate.load(SeqCst);
+        assert_eq!(first, if beyond { 6_000_000 } else { 9_000_000 });
+        // What was sent stays in the stack.
+        *COUNTERS.lock().unwrap() = stuck;
+        SCRIPT.frame_bytes.store(200_000, SeqCst);
+        rx.send(&ControlMessage::Kf);
+        rx.pump(1200);
+        SCRIPT.frame_bytes.store(0, SeqCst);
+        // Held back meanwhile, and lower once frames flow again.
+        *COUNTERS.lock().unwrap() = Some(Counters {
+            sent: 10_000_000,
+            ..stuck.unwrap()
+        });
+        rx.pump(600);
+        rx.send(&ControlMessage::Kf);
+        rx.pump(300);
+        let then = SCRIPT.bitrate.load(SeqCst);
+        if beyond {
+            assert!(then < first, "{then}");
+        } else {
+            assert_eq!(then, first);
+        }
+        sender.finish().unwrap();
+    }
 }
 
 #[test]

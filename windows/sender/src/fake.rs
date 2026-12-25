@@ -33,6 +33,8 @@ pub struct Script {
     pub black_fails: AtomicBool,
     /// Encoded frames are padded to this many bytes (0: as they are).
     pub frame_bytes: AtomicUsize,
+    /// The bitrate the encoder was last given.
+    pub bitrate: AtomicU32,
     pub opens: AtomicUsize,
     pub encodes: AtomicUsize,
     pub black_attempts: AtomicUsize,
@@ -53,6 +55,7 @@ pub static SCRIPT: Script = Script {
     ignore_force: AtomicBool::new(false),
     black_fails: AtomicBool::new(false),
     frame_bytes: AtomicUsize::new(0),
+    bitrate: AtomicU32::new(0),
     opens: AtomicUsize::new(0),
     encodes: AtomicUsize::new(0),
     black_attempts: AtomicUsize::new(0),
@@ -78,6 +81,7 @@ impl Script {
             b.store(false, SeqCst);
         }
         input::take_acts();
+        *tcp_info::COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.hz.store(60, SeqCst);
         self.withhold.store(0, SeqCst);
         for n in [
@@ -176,6 +180,18 @@ pub mod display {
 
     pub fn refresh_hz(_: &str) -> Option<u32> {
         Some(SCRIPT.hz.load(SeqCst))
+    }
+}
+
+pub mod tcp_info {
+    use super::*;
+    use crate::link::Counters;
+
+    /// The TCP stack's answers; `None`: it gives none.
+    pub static COUNTERS: Mutex<Option<Counters>> = Mutex::new(None);
+
+    pub fn counters(_: &std::net::TcpStream) -> Option<Counters> {
+        *COUNTERS.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -283,6 +299,7 @@ pub mod video {
     impl Video {
         pub fn open(_: &str, cfg: &EncoderConfig) -> Result<Self> {
             SCRIPT.opens.fetch_add(1, SeqCst);
+            SCRIPT.bitrate.store(cfg.bitrate, SeqCst);
             if SCRIPT.open_fails.load(SeqCst) {
                 bail!("no DXGI output");
             }
@@ -303,6 +320,10 @@ pub mod video {
 
         pub fn have_frame(&self) -> bool {
             !SCRIPT.no_image.load(SeqCst)
+        }
+
+        pub fn set_bitrate(&mut self, bitrate: u32) {
+            SCRIPT.bitrate.store(bitrate, SeqCst);
         }
 
         pub fn wants_keyframe(&mut self) -> bool {

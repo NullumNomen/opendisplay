@@ -58,6 +58,7 @@ pub mod hardware;
 #[cfg(windows)]
 pub mod input;
 pub mod layout;
+pub mod link;
 pub mod modes;
 pub mod monitor;
 pub mod pause;
@@ -66,6 +67,9 @@ pub mod redial;
 #[cfg(any(windows, test))]
 pub mod session;
 pub mod size;
+pub mod tailscale;
+#[cfg(windows)]
+pub mod tcp_info;
 pub mod usbmux;
 #[cfg(windows)]
 pub mod video;
@@ -74,4 +78,4 @@ pub mod video;
 #[cfg(all(test, not(windows)))]
 mod fake;
 #[cfg(all(test, not(windows)))]
-use fake::{console, cursor, display, input, video};
+use fake::{console, cursor, display, input, tcp_info, video};

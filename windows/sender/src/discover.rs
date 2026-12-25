@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use opendisplay_proto::{DEFAULT_PORT, SERVICE_TYPE};
 
-use crate::{adb, redial, usbmux};
+use crate::{adb, link, redial, tailscale, usbmux};
 
 #[derive(Debug, Clone)]
 pub struct WifiReceiver {
@@ -64,6 +64,30 @@ pub fn browse(timeout: Duration) -> Result<Vec<WifiReceiver>> {
     Ok(out)
 }
 
+/// Receiver `id`, wherever it is: `lan` as Bonjour finds it, else over
+/// Tailscale. Both are asked at once, as neither answers quickly when it is
+/// not there.
+fn locate(
+    id: &str,
+    timeout: Duration,
+) -> Result<(Vec<WifiReceiver>, impl FnOnce() -> Option<SocketAddr>)> {
+    let tailnet = std::thread::spawn(tailscale::receivers);
+    let lan = browse(timeout)?;
+    let id = id.to_string();
+    Ok((lan, move || {
+        let found = tailnet.join().unwrap_or_default();
+        found.iter().find(|r| r.is(&id)).map(|r| r.addr)
+    }))
+}
+
+impl WifiReceiver {
+    fn is(&self, id: &str) -> bool {
+        self.id
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case(id))
+    }
+}
+
 /// Where to dial and who must answer, redialed on every reconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -113,6 +137,9 @@ impl Target {
         };
         let net = match &self.net {
             Net::Off => None,
+            Net::Addr(a) | Net::Found(Some(a)) if link::leaves_the_lan(a.ip()) => {
+                Some(format!("{a} (Tailscale)"))
+            }
             Net::Addr(a) | Net::Found(Some(a)) => Some(format!("{a} (Wi-Fi/LAN)")),
             Net::Found(None) => Some("Wi-Fi/LAN once it is seen".into()),
         };
@@ -166,9 +193,37 @@ impl Target {
         }
     }
 
-    /// Look the pinned receiver up on Bonjour again: whether it is at
-    /// another address now (DHCP, another network). A receiver that is not
-    /// seen leaves the network leg waiting.
+    /// Whether the receiver runs now, on the network or over Tailscale; the
+    /// next dial goes there.
+    pub fn seen(&mut self, id: &str, timeout: Duration) -> Option<bool> {
+        let (lan, tailnet) = locate(id, timeout).ok()?;
+        let at = lan.iter().find(|r| r.is(id)).map(|r| r.addr);
+        let Some(at) = at.or_else(tailnet) else {
+            return Some(false);
+        };
+        if matches!(self.net, Net::Found(_)) {
+            self.net = Net::Found(Some(at));
+        }
+        Some(true)
+    }
+
+    /// Before a dial over Tailscale: whether the receiver is on this network
+    /// by now, where there is no limit on the picture.
+    pub fn prefer_lan(&mut self, timeout: Duration) {
+        let (Some(id), Net::Found(Some(at))) = (&self.id, &self.net) else {
+            return;
+        };
+        if link::leaves_the_lan(at.ip())
+            && let Ok(lan) = browse(timeout)
+            && let Some(r) = lan.iter().find(|r| r.is(id))
+        {
+            self.net = Net::Found(Some(r.addr));
+        }
+    }
+
+    /// Look the pinned receiver up again, on Bonjour and then over
+    /// Tailscale: whether it is at another address now (DHCP, another
+    /// network). A receiver that is not seen leaves the network leg waiting.
     pub fn found_again(&mut self, timeout: Duration, mismatch: bool) -> bool {
         let Some(id) = self.id.clone() else {
             return false;
@@ -178,11 +233,19 @@ impl Target {
             Net::Addr(a) | Net::Found(Some(a)) => Some(a),
             Net::Found(None) => None,
         };
-        let Ok(found) = browse(timeout) else {
+        let Ok((lan, tailnet)) = locate(&id, timeout) else {
             return false;
         };
-        let found: Vec<_> = found.iter().map(|r| (r.id.as_deref(), r.addr)).collect();
-        match redial::moved(&id, current, &found) {
+        let found: Vec<_> = lan.iter().map(|r| (r.id.as_deref(), r.addr)).collect();
+        let on_lan = lan.iter().any(|r| r.is(&id));
+        let moved = redial::moved(&id, current, &found).or_else(|| {
+            // Where it is dialed already is not a move.
+            (!on_lan)
+                .then(tailnet)
+                .flatten()
+                .filter(|&a| Some(a) != current)
+        });
+        match moved {
             Some(addr) => {
                 self.net = Net::Found(Some(addr));
                 true
@@ -331,7 +394,17 @@ pub fn resolve(to: Option<&str>, pick: Option<&str>, timeout: Duration) -> Resul
         // Nothing picked yet: only a device the user plugged in.
         return Ok(cable_only(Cable::Any));
     }
-    choose(to.unwrap_or_default(), &browse(timeout)?, timeout)
+    let to = to.unwrap_or_default();
+    let mut found = browse(timeout)?;
+    if to != "wifi" && !found.iter().any(|r| matches(to, r)) {
+        found.extend(tailscale::receivers());
+    }
+    choose(to, &found, timeout)
+}
+
+/// Whether `r` is what `to` (a name or an id) means.
+fn matches(to: &str, r: &WifiReceiver) -> bool {
+    r.name.to_lowercase().contains(&to.to_lowercase()) || r.is(to)
 }
 
 /// An address the user typed, with no Bonjour identity to check yet.
@@ -348,13 +421,7 @@ fn explicit(addr: SocketAddr) -> Target {
 fn choose(to: &str, found: &[WifiReceiver], timeout: Duration) -> Result<Target> {
     let matching: Vec<&WifiReceiver> = found
         .iter()
-        .filter(|r| {
-            to == "wifi"
-                || r.name.to_lowercase().contains(&to.to_lowercase())
-                || r.id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(to))
-        })
+        .filter(|r| to == "wifi" || matches(to, r))
         .collect();
     match matching.as_slice() {
         [r] => Ok(match &r.id {

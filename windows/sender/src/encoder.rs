@@ -801,6 +801,18 @@ impl Encoder {
         Ok(())
     }
 
+    /// Change the bitrate while encoding.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        if let Some(c) = &self.codec {
+            set_codec(
+                c,
+                &CODECAPI_AVEncCommonMeanBitRate,
+                VARIANT::from(bitrate),
+                "a new bitrate",
+            );
+        }
+    }
+
     /// Whether an output was dropped since the last call, so the caller
     /// asks for a keyframe.
     pub fn take_wants_keyframe(&mut self) -> bool {

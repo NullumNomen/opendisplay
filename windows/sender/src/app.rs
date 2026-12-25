@@ -162,6 +162,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
             grace: session::GRACE,
             sizing: cfg.sizing,
             command_is_control: cfg.command_is_control,
+            follow_link: crate::link::leaves_the_lan,
         },
         stop,
     );

@@ -21,10 +21,12 @@ use crate::cursor::{self, CursorPos};
 use crate::desktop::{self, DesktopOptions, DesktopPlan, HELLO_DEBOUNCE, OutputMode};
 use crate::discover::{self, Cable, Net, Target};
 use crate::input::Injector;
+use crate::link::{self, Advice, Link};
 use crate::monitor::{DisplayBackend, Monitor, Rect, looks_virtual};
 use crate::pause::{Pause, Step};
 use crate::redial::{self, UsbGate};
 use crate::size::Sizing;
+use crate::tcp_info;
 use crate::video::{self, EncoderConfig, Video};
 
 /// Encoded frames allowed in the writer queue before capture waits. Frames
@@ -50,6 +52,9 @@ pub struct Options {
     pub sizing: Sizing,
     /// The receiver's left Command key is Ctrl (see `hardware::stroke`).
     pub command_is_control: bool,
+    /// Whether to follow the speed of the link to a receiver at this address
+    /// (`link`).
+    pub follow_link: fn(IpAddr) -> bool,
 }
 
 /// A receiver that drops off (cable pulled, Wi-Fi gone) keeps its virtual
@@ -244,14 +249,10 @@ pub fn run(
         // Waiting for the receiver app to reopen: nothing else (a display
         // or session that comes and goes) reports over AppClosed.
         if let Some(after) = &mut closed {
-            let seen = after.id.as_deref().and_then(|id| {
-                let found = discover::browse(Duration::from_secs(3)).ok()?;
-                Some(
-                    found
-                        .iter()
-                        .any(|r| r.id.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(id))),
-                )
-            });
+            let seen = after
+                .id
+                .as_deref()
+                .and_then(|id| target.seen(id, Duration::from_secs(3)));
             let cable = match target.cable {
                 Cable::Off => Vec::new(),
                 _ => discover::cable_serials(),
@@ -342,6 +343,7 @@ pub fn run(
         if was_blocked && allow_usb {
             info!("the devices on the USB cable changed; trying the cable again");
         }
+        target.prefer_lan(Duration::from_millis(1500));
         let (stream, device) = match target.dial(allow_usb) {
             Ok(s) => s,
             Err(e) => {
@@ -597,7 +599,7 @@ impl Pipeline {
         width: u32,
         height: u32,
         fps: u32,
-        bitrate: u32,
+        advice: Arc<Advice>,
         software: bool,
         low_power: bool,
         force_idr: Arc<AtomicBool>,
@@ -622,7 +624,7 @@ impl Pipeline {
                     width,
                     height,
                     fps,
-                    bitrate,
+                    bitrate: advice.bitrate(),
                     prefer_software: software,
                     low_power,
                 };
@@ -656,6 +658,7 @@ impl Pipeline {
                             if let Err(e) = pipeline_loop(
                                 &device_name,
                                 &cfg,
+                                &advice,
                                 &s,
                                 &force_idr,
                                 &in_flight,
@@ -692,12 +695,14 @@ impl Drop for Pipeline {
 fn pipeline_loop(
     device_name: &str,
     cfg: &EncoderConfig,
+    advice: &Advice,
     stop: &AtomicBool,
     force_idr: &AtomicBool,
     in_flight: &AtomicUsize,
     events: &Sender<Event>,
 ) -> Result<()> {
-    let mut video = Video::open(device_name, cfg)?;
+    let mut bitrate = advice.bitrate();
+    let mut video = Video::open(device_name, &EncoderConfig { bitrate, ..*cfg })?;
     let _ = events.send(Event::EncoderReady { fps: video.fps });
     let opened = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / video.fps as f64);
@@ -744,8 +749,17 @@ fn pipeline_loop(
         if !(dirty || owed.is_some()) || now < schedule.earliest() {
             continue;
         }
-        if in_flight.load(Ordering::Relaxed) >= MAX_VIDEO_IN_FLIGHT {
-            continue; // the link is behind; encode the latest image once it drains
+        if in_flight.load(Ordering::Relaxed) >= MAX_VIDEO_IN_FLIGHT || advice.hold() {
+            // The link is behind; encode the latest image once it drains. A
+            // keyframe that waits for that is not the encoder's failure.
+            if owed.is_some() {
+                owed = Some(now);
+            }
+            continue;
+        }
+        if bitrate != advice.bitrate() {
+            bitrate = advice.bitrate();
+            video.set_bitrate(bitrate);
         }
         // Forced once, and again if the encoder seems to have ignored it.
         let idr = owed.is_some() && forced.is_none_or(|t| t.elapsed() >= KEYFRAME_FORCE_AGAIN);
@@ -1023,6 +1037,7 @@ fn connection(
     streamed: &mut bool,
 ) -> Result<Outcome> {
     let usb = cable.is_some();
+    let follow = !usb && peer.is_some_and(opts.follow_link);
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let connected_at = Instant::now();
     let mut hellos = 0u32;
@@ -1061,6 +1076,10 @@ fn connection(
     // growing without end.
     let in_flight = Arc::new(AtomicUsize::new(0));
     let queued = Arc::new(AtomicUsize::new(0));
+    // Every byte handed to the writer, for `link`.
+    let mut given = 0u64;
+    let mut link: Option<Link> = None;
+    let mut advice = Arc::new(Advice::fixed(0));
     stream.set_write_timeout(Some(WRITE_STALL))?;
     let (wtx, wrx) = mpsc::channel::<(Vec<u8>, Out)>();
     let mut writer = stream.try_clone()?;
@@ -1143,6 +1162,7 @@ fn connection(
                 SenderAction::Send(_) if greeted.is_none() => {}
                 SenderAction::Send(bytes) => {
                     queued.fetch_add(bytes.len(), Ordering::Relaxed);
+                    given += bytes.len() as u64;
                     let _ = wtx.send((bytes, Out::Control));
                 }
                 SenderAction::SendCursorDatagram(d) => {
@@ -1184,7 +1204,12 @@ fn connection(
                         h.id.as_deref().unwrap_or("-"),
                         h.pv.unwrap_or(1)
                     );
-                    match desktop::plan(&h, &opts.desktop) {
+                    let mut wanted = opts.desktop;
+                    if follow {
+                        let cap = wanted.max_fps.unwrap_or(link::MAX_FPS);
+                        wanted.max_fps = Some(cap.min(link::MAX_FPS));
+                    }
+                    match desktop::plan(&h, &wanted) {
                         Ok(p) => {
                             info!("plan: {p}");
                             // Other capabilities (a smaller decoder, say):
@@ -1313,6 +1338,21 @@ fn connection(
                         b
                     }
                 });
+                advice = Arc::new(Advice::fixed(if follow {
+                    // A new pipeline keeps what was learned about the link.
+                    let ceiling = opts.bitrate.unwrap_or(bitrate.min(link::CEILING));
+                    let link = link.get_or_insert_with(|| {
+                        info!(
+                            "the receiver is beyond this network: up to {fps} fps and {:.0} \
+                             Mbit/s, as the link allows",
+                            f64::from(ceiling) / 1e6
+                        );
+                        Link::new(ceiling, Instant::now())
+                    });
+                    link.bitrate()
+                } else {
+                    bitrate
+                }));
                 if opts.power_saving {
                     info!(
                         "battery saver: {fps} fps cap, {:.1} Mbit/s, fastest encoder preset",
@@ -1379,7 +1419,7 @@ fn connection(
                     sw,
                     sh,
                     fps,
-                    bitrate,
+                    advice.clone(),
                     opts.software_encoder,
                     opts.power_saving,
                     force_idr.clone(),
@@ -1435,6 +1475,7 @@ fn connection(
                 for a in actions {
                     if let SenderAction::Send(bytes) = a {
                         queued.fetch_add(bytes.len(), Ordering::Relaxed);
+                        given += bytes.len() as u64;
                         let _ = wtx.send((bytes, out));
                     }
                 }
@@ -1531,6 +1572,12 @@ fn connection(
         }
         if live && let Some(i) = injector.as_mut() {
             i.tick();
+        }
+        if let Some(l) = link.as_mut().filter(|l| l.due(Instant::now()))
+            && let Some(counters) = tcp_info::counters(&stream)
+            && let Some(news) = l.look(Instant::now(), given, counters, &advice)
+        {
+            info!("{news}");
         }
         if lock_checked.elapsed() >= LOCK_POLL {
             lock_checked = Instant::now();

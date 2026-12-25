@@ -72,6 +72,11 @@ impl Video {
         self.enc.encode(&nv12, idr)
     }
 
+    /// Spend `bitrate` from the next frame on.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        self.enc.set_bitrate(bitrate);
+    }
+
     /// Whether the encoder dropped an output it could not make conform
     /// (§5.1) since the last call: the receiver needs a keyframe.
     pub fn wants_keyframe(&mut self) -> bool {

@@ -2,7 +2,8 @@
 
 use od_windows_sender::app::{self, RunConfig, SingleInstance};
 use od_windows_sender::{
-    adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, session, usbmux,
+    adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, session, tailscale,
+    usbmux,
 };
 
 use std::io::Write;
@@ -200,6 +201,15 @@ fn real_main(cli: Cli) -> Result<()> {
                     }
                 }
                 Err(e) => println!("  mDNS failed: {e:#}"),
+            }
+            println!("Receivers over Tailscale:");
+            let tailnet = tailscale::receivers();
+            if tailnet.is_empty() {
+                println!("  (none)");
+            }
+            for r in tailnet {
+                let id = r.id.as_deref().unwrap_or("-");
+                println!("  {}  {}  id {id}  pv {}", r.name, r.addr, r.pv);
             }
             println!("USB devices (usbmuxd):");
             match usbmux::list_devices() {

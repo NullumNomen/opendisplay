@@ -14,7 +14,7 @@ use od_windows_sender::app::{self, RunConfig, SingleInstance};
 use od_windows_sender::desktop::OutputMode;
 use od_windows_sender::session::Status;
 use od_windows_sender::size::{self, DisplaySize, Sizing};
-use od_windows_sender::{adb, discover, display, driver, monitor, usbmux};
+use od_windows_sender::{adb, discover, display, driver, monitor, tailscale, usbmux};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -187,15 +187,32 @@ fn cabled() -> (Vec<Cabled>, Option<String>) {
 fn watch_devices() {
     let _ = std::thread::Builder::new().name("scan".into()).spawn(|| {
         let mut net: Vec<(String, String)> = Vec::new();
+        let mut tailnet: Vec<(String, String)> = Vec::new();
+        let named = |found: Vec<discover::WifiReceiver>| -> Vec<(String, String)> {
+            found
+                .into_iter()
+                .filter_map(|r| Some((r.id?, r.name)))
+                .collect()
+        };
         let mut round = 0u32;
         loop {
             if round.is_multiple_of(3)
                 && let Ok(found) = discover::browse(Duration::from_secs(2))
             {
-                net = found
-                    .into_iter()
-                    .filter_map(|r| Some((r.id?, r.name)))
-                    .collect();
+                net = named(found);
+                // Over Tailscale only what is not here, and not while a
+                // receiver is streamed to: it would be asked every time.
+                let busy = STATUS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|(_, s)| streaming(s));
+                if !net.is_empty() {
+                    tailnet.clear();
+                } else if !busy {
+                    tailnet = named(tailscale::receivers());
+                }
+                net.extend(tailnet.iter().cloned());
             }
             // Where the user put the virtual screens, for next time.
             display::track_layout();
