@@ -25,12 +25,13 @@ pub fn doctor() {
     }
     match crate::monitor::own_monitor(display::monitors()) {
         Some(m) => println!(
-            "  monitor: {} {}x{} at {} Hz, {}% scaling",
+            "  monitor: {} {}x{} at {} Hz, {}% scaling{}",
             m.device_name,
             m.size().0,
             m.size().1,
             display::refresh_hz(&m.device_name).unwrap_or(0),
-            m.dpi * 100 / 96
+            m.dpi * 100 / 96,
+            if m.primary { ", the main screen" } else { "" }
         ),
         None if !display::virtual_monitors().is_empty() => {
             println!("  monitor: present, off the desktop until a receiver connects")

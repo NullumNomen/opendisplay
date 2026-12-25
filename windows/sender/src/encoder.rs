@@ -297,6 +297,8 @@ pub struct EncoderConfig {
     pub quality: Option<u32>,
     /// Let the encoder hold several pictures (its low-latency mode off).
     pub buffered: bool,
+    /// The most bytes a frame may take, about (`link::frame_limit`).
+    pub frame_limit: Option<u32>,
 }
 
 pub struct Encoder {
@@ -666,6 +668,17 @@ impl Encoder {
                     VARIANT::from(cfg.bitrate),
                     "bitrate",
                 );
+                // The rate control's buffer, in bytes for H.264 and HEVC: no
+                // frame is larger. Set once: a new size while it runs may
+                // cost a keyframe.
+                if let Some(bytes) = cfg.frame_limit {
+                    set_codec(
+                        c,
+                        &CODECAPI_AVEncCommonBufferSize,
+                        VARIANT::from(bytes),
+                        "a frame size limit",
+                    );
+                }
                 set_codec(
                     c,
                     &CODECAPI_AVEncMPVDefaultBPictureCount,

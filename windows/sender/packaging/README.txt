@@ -76,7 +76,7 @@ In the window:
   running.
 
 Right-click the icon for the menu: Extend or Mirror a screen, Screens at
-their real size, Connection (Automatic, USB cable only, Wi-Fi only),
+their real size, Use the device as the main screen, Connection (Automatic, USB cable only, Wi-Fi only),
 Receiver, Battery saver, Left Command key works as Ctrl, Play this PC's sound
 on the device, HEVC up to 120 fps, Start with Windows, Write log file, Install virtual
 display driver (while it is missing) and Quit OpenDisplay.
@@ -117,6 +117,9 @@ Troubleshooting
 - The picture is wrong or breaks up: untick "HEVC, up to 120 fps" in the menu.
 - Not more than 60 fps on an iPad Pro: run od-sender.exe install-driver again
   (it adds the 120 Hz sizes), and see od-sender.exe doctor for "HEVC".
+- The main screen stayed on a device that is gone: it goes back 10 seconds
+  after the device leaves, once Windows is unlocked. By hand:
+      od-sender.exe virtual-display off
 - Nothing found on Wi-Fi: OpenDisplay open in the foreground, Local Network
   access allowed on an iPhone or iPad, the PC's network set to Private. Or
   connect directly: od-sender.exe run --to 192.168.1.50

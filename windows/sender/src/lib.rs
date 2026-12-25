@@ -60,6 +60,8 @@ pub mod hardware;
 pub mod input;
 pub mod layout;
 pub mod link;
+#[cfg(windows)]
+pub mod main_screen;
 pub mod modes;
 pub mod monitor;
 pub mod pause;

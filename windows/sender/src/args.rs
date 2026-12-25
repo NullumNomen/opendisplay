@@ -78,6 +78,12 @@ pub struct RunArgs {
     /// use HEVC, at up to 120 fps on the same network.
     #[arg(long)]
     pub no_hevc: bool,
+    /// Make the device's screen this PC's main screen while it is connected
+    /// (with the virtual monitor): the taskbar and new windows are there.
+    /// The main screen goes back when the device leaves, and also if this
+    /// program is ended or the PC restarts.
+    #[arg(long)]
+    pub main_screen: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     pub duration: Option<f64>,
@@ -143,6 +149,10 @@ pub enum Command {
         #[arg(long, hide = true)]
         no_pause: bool,
     },
+    /// Wait for the process `pid` to end and put the main screen back if it
+    /// did not (`main_screen::guard`).
+    #[command(hide = true)]
+    RestoreMainScreen { pid: u32 },
     /// Exit code 0 when the virtual display driver is installed, else 1
     /// (for installers).
     #[command(hide = true)]
@@ -183,6 +193,10 @@ pub enum Command {
         buffered: bool,
         #[arg(long, default_value_t = 8.0, value_name = "Mbit/s")]
         bitrate: f64,
+        /// The most a frame may take, as beyond the local network (there
+        /// 140 KB at up to 18 Mbit/s).
+        #[arg(long, value_name = "KB")]
+        frame_limit: Option<u32>,
     },
 }
 
@@ -224,6 +238,18 @@ mod tests {
             );
             assert!(ok, "{cmd} ran as something else");
         }
+    }
+
+    #[test]
+    fn the_main_screen_is_only_moved_when_asked() {
+        assert!(!RunArgs::background().main_screen);
+        let cli = parse(&["run", "--main-screen"]);
+        assert!(matches!(cli.command, Some(Command::Run(r)) if r.main_screen));
+        let cli = parse(&["restore-main-screen", "42"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::RestoreMainScreen { pid: 42 })
+        ));
     }
 
     #[test]

@@ -70,6 +70,10 @@ pub struct Options {
 /// to the other screens (PROTOCOL.md §8.2).
 pub const GRACE: Duration = Duration::from_secs(10);
 
+/// How long after a release that failed (Windows is locked, say) it is tried
+/// again.
+const RELEASE_AGAIN: Duration = Duration::from_secs(2);
+
 /// Battery saver: frame-rate cap and bitrate share.
 pub const POWER_SAVING_FPS: f32 = 30.0;
 const POWER_SAVING_BITRATE: f64 = 0.6;
@@ -526,7 +530,7 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    release();
+    keeper.finish();
     Ok(())
 }
 
@@ -553,7 +557,7 @@ impl Keeper {
                 if due.is_some_and(|t| Instant::now() >= t) {
                     *due = None;
                     info!("the receiver did not come back; releasing its display");
-                    b.lock().unwrap_or_else(|e| e.into_inner()).release();
+                    *due = Self::take_down(&b);
                 }
                 drop(due);
                 std::thread::sleep(Duration::from_millis(50));
@@ -584,11 +588,25 @@ impl Keeper {
 
     fn release(&self) {
         let mut due = self.due();
-        *due = None;
-        self.backend
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release();
+        *due = Self::take_down(&self.backend);
+    }
+
+    /// Release the display. When to do it again, if it did not work out.
+    fn take_down(backend: &SharedDisplay) -> Option<Instant> {
+        let mut b = backend.lock().unwrap_or_else(|e| e.into_inner());
+        b.release();
+        b.unfinished().then(|| Instant::now() + RELEASE_AGAIN)
+    }
+
+    /// Nobody tries again once the run is over: do so now, for a moment.
+    fn finish(&self) {
+        for _ in 0..3 {
+            self.release();
+            if self.due().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
 }
 
@@ -649,6 +667,7 @@ impl Pipeline {
                     low_power,
                     quality: None,
                     buffered: false,
+                    frame_limit: advice.frame_limit(),
                 };
                 let mut pause = Pause::default();
                 while !s.load(Ordering::Relaxed) {
@@ -1181,6 +1200,8 @@ fn connection(
     let mut input_released = false;
     let mut cursor_handle: Option<JoinHandle<()>> = None;
     let mut injector: Option<Injector> = None;
+    // The streamed monitor, as input and the pointer know it.
+    let mut shows: Option<Monitor> = None;
     let mut pipeline: Option<Pipeline> = None;
     let mut plans: Plans<DesktopPlan> = Plans::new(HELLO_DEBOUNCE);
     let mut capture_fps = 0.0;
@@ -1412,7 +1433,7 @@ fn connection(
                         b
                     }
                 });
-                advice = Arc::new(Advice::fixed(if follow {
+                advice = Arc::new(if follow {
                     // A new pipeline keeps what was learned about the link.
                     let ceiling = opts.bitrate.unwrap_or(bitrate.min(link::CEILING));
                     let link = link.get_or_insert_with(|| {
@@ -1423,10 +1444,10 @@ fn connection(
                         );
                         Link::new(ceiling, Instant::now())
                     });
-                    link.bitrate()
+                    Advice::following(link.bitrate(), ceiling)
                 } else {
-                    bitrate
-                }));
+                    Advice::fixed(bitrate)
+                });
                 if opts.power_saving {
                     info!(
                         "battery saver: {fps} fps cap, {:.1} Mbit/s, fastest encoder preset",
@@ -1467,6 +1488,7 @@ fn connection(
                 }
                 stream_cfg = Some(cfg);
                 *cursor_rect.lock().unwrap() = monitor.rect;
+                shows = Some(monitor.clone());
                 cursor_resend.store(true, Ordering::Relaxed);
                 match injector.as_mut() {
                     Some(i) => i.set_monitor(&monitor),
@@ -1682,6 +1704,25 @@ fn connection(
             if !console::session_is_active() {
                 info!("another Windows user is at the screen; disconnecting");
                 break Outcome::Inactive;
+            }
+            // Other screens come, go and become the main one: the same
+            // monitor is then elsewhere on the desktop.
+            if let Some(m) = &mut shows
+                && let Some((x, y)) = crate::display::position(&m.device_name)
+                && (x, y) != (m.rect.left, m.rect.top)
+            {
+                let (w, h) = m.size();
+                m.rect = Rect {
+                    left: x,
+                    top: y,
+                    right: x + w as i32,
+                    bottom: y + h as i32,
+                };
+                *cursor_rect.lock().unwrap() = m.rect;
+                cursor_resend.store(true, Ordering::Relaxed);
+                if let Some(i) = injector.as_mut() {
+                    i.set_monitor(m);
+                }
             }
         }
     };

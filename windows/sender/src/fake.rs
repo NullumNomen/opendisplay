@@ -42,6 +42,8 @@ pub struct Script {
     pub frame_bytes: AtomicUsize,
     /// The bitrate the encoder was last given.
     pub bitrate: AtomicU32,
+    /// The most bytes a frame may take (0: no limit).
+    pub frame_limit: AtomicU32,
     pub opens: AtomicUsize,
     pub encodes: AtomicUsize,
     pub black_attempts: AtomicUsize,
@@ -67,6 +69,7 @@ pub static SCRIPT: Script = Script {
     black_fails: AtomicBool::new(false),
     frame_bytes: AtomicUsize::new(0),
     bitrate: AtomicU32::new(0),
+    frame_limit: AtomicU32::new(0),
     opens: AtomicUsize::new(0),
     encodes: AtomicUsize::new(0),
     black_attempts: AtomicUsize::new(0),
@@ -196,6 +199,13 @@ pub mod display {
     pub fn refresh_hz(_: &str) -> Option<u32> {
         Some(SCRIPT.hz.load(SeqCst))
     }
+
+    /// Where the streamed monitor is; `None`: where it was.
+    pub static POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+    pub fn position(_: &str) -> Option<(i32, i32)> {
+        *POSITION.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub mod sound {
@@ -242,6 +252,8 @@ pub mod input {
 
     /// What keyboard and trackpad input did, since the last look.
     static ACTS: Mutex<Vec<Act>> = Mutex::new(Vec::new());
+    /// The monitor input was last sent to, by its place.
+    pub static AT: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
     pub fn take_acts() -> Vec<Act> {
         std::mem::take(&mut ACTS.lock().unwrap_or_else(|e| e.into_inner()))
@@ -259,7 +271,9 @@ pub mod input {
                 },
             ))
         }
-        pub fn set_monitor(&mut self, _: &Monitor) {}
+        pub fn set_monitor(&mut self, m: &Monitor) {
+            *AT.lock().unwrap_or_else(|e| e.into_inner()) = (m.rect.left, m.rect.top);
+        }
         fn did(&self, acts: Vec<Act>) {
             ACTS.lock().unwrap_or_else(|e| e.into_inner()).extend(acts);
         }
@@ -321,6 +335,7 @@ pub mod video {
         pub low_power: bool,
         pub quality: Option<u32>,
         pub buffered: bool,
+        pub frame_limit: Option<u32>,
     }
 
     pub struct Runtime;
@@ -343,6 +358,8 @@ pub mod video {
         pub fn open(_: &str, cfg: &EncoderConfig) -> Result<Self> {
             SCRIPT.opens.fetch_add(1, SeqCst);
             SCRIPT.bitrate.store(cfg.bitrate, SeqCst);
+            let limit = cfg.frame_limit.unwrap_or(0);
+            SCRIPT.frame_limit.store(limit, SeqCst);
             if SCRIPT.open_fails.load(SeqCst) {
                 bail!("no DXGI output");
             }

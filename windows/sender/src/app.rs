@@ -51,6 +51,8 @@ pub struct RunConfig {
     pub sound: bool,
     /// HEVC, and with it up to 120 fps, where both ends can.
     pub hevc: bool,
+    /// The virtual screen is this PC's main screen while a device has it.
+    pub main_screen: bool,
 }
 
 impl Default for RunConfig {
@@ -75,6 +77,7 @@ impl Default for RunConfig {
             command_is_control: true,
             sound: true,
             hevc: true,
+            main_screen: false,
         }
     }
 }
@@ -95,10 +98,11 @@ pub fn backend(
     display: &str,
     resize: Option<bool>,
     screen: Option<usize>,
+    main_screen: bool,
 ) -> Box<dyn DisplayBackend> {
     match display {
-        "auto" => return Box::new(display::AutoDisplay::default()),
-        "virtual" => return Box::new(display::virtual_monitor(screen)),
+        "auto" => return Box::new(display::AutoDisplay::new(main_screen)),
+        "virtual" => return Box::new(display::virtual_monitor(screen, main_screen)),
         _ => {}
     }
     let source = monitor_source(display);
@@ -148,7 +152,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
         discover::Cable::Android(None) | discover::Cable::Any => Some(None),
         _ => None,
     };
-    let backend = backend(&cfg.display, cfg.resize, cfg.screen);
+    let backend = backend(&cfg.display, cfg.resize, cfg.screen, cfg.main_screen);
     info!("display: {}", backend.name());
     let mut desktop = cfg.desktop;
     if cfg.battery_saver {

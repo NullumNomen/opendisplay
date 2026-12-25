@@ -122,6 +122,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         command_is_windows_key,
         no_sound,
         no_hevc,
+        main_screen,
         duration,
     } = args;
     let stop = STOP
@@ -166,6 +167,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         command_is_control: !command_is_windows_key,
         sound: !no_sound,
         hevc: !no_hevc,
+        main_screen,
     };
     // Without the log, a run that waits (another app's monitors, no
     // driver) would wait without a word.
@@ -284,6 +286,9 @@ fn real_main(cli: Cli) -> Result<()> {
                 match monitor::own_monitor(display::monitors()) {
                     Some(m) => {
                         display::Win32.gate()?;
+                        if display::Win32.restore_main()? == monitor::Main::OnlyOurs {
+                            bail!("{} is the only screen; it stays", m.device_name);
+                        }
                         display::detach(&m.device_name)?;
                         println!("off: {} detached", m.device_name);
                     }
@@ -307,6 +312,7 @@ fn real_main(cli: Cli) -> Result<()> {
             driver::set_no_pause(no_pause);
             driver::uninstall()?
         }
+        Command::RestoreMainScreen { pid } => od_windows_sender::main_screen::guard(pid),
         Command::DriverInstalled => std::process::exit(if driver::installed() { 0 } else { 1 }),
         Command::Screenshot { display, out } => screenshot(&display, &out)?,
         Command::Probe {
@@ -321,6 +327,7 @@ fn real_main(cli: Cli) -> Result<()> {
             quality,
             buffered,
             bitrate,
+            frame_limit,
         } => {
             let video = if hevc { Codec::Hevc } else { Codec::H264 };
             let cfg = encoder::EncoderConfig {
@@ -333,6 +340,7 @@ fn real_main(cli: Cli) -> Result<()> {
                 low_power: false,
                 quality,
                 buffered,
+                frame_limit: frame_limit.map(|kb| kb.saturating_mul(1000)),
             };
             probe(&display, &cfg, frames, &out)?;
         }
@@ -460,6 +468,8 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
     );
     let mut file = std::fs::File::create(out).with_context(|| format!("creating {out}"))?;
     let (mut n, mut bytes, mut idrs) = (0u32, 0usize, 0u32);
+    // The largest keyframe, and the largest other frame.
+    let mut largest = [0usize; 2];
     // Frames that break PROTOCOL.md §5.1, checked as a receiver would.
     let (mut emitted, mut bad, mut dropped) = (0u32, 0u32, 0u32);
     // Several pictures in the encoder at a time, as a session has them.
@@ -494,6 +504,8 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
             file.write_all(&e.annexb)?;
             bytes += e.annexb.len();
             idrs += e.idr as u32;
+            let most = &mut largest[usize::from(!e.idr)];
+            *most = e.annexb.len().max(*most);
         }
         // Outputs the live path drops (and answers with a keyframe).
         dropped += enc.take_wants_keyframe() as u32;
@@ -522,6 +534,11 @@ fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) ->
         cfg.video,
         emitted as f64 / took,
         inside.as_secs_f64() * 1000.0 / emitted.max(1) as f64,
+    );
+    println!(
+        "largest keyframe {:.0} KB, largest other frame {:.0} KB",
+        largest[0] as f64 / 1e3,
+        largest[1] as f64 / 1e3
     );
     if dropped > 0 {
         println!("{dropped} outputs could not be made to follow PROTOCOL.md §5.1 and were dropped");

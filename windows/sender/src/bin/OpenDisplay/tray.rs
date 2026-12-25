@@ -65,6 +65,7 @@ const ID_RECEIVER: usize = 200;
 const ID_COMMAND_KEY: usize = 38;
 const ID_SOUND: usize = 39;
 const ID_HEVC: usize = 45;
+const ID_MAIN_SCREEN: usize = 46;
 const ID_QUIT: usize = 99;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -218,6 +219,7 @@ fn watch_devices() {
             }
             // Where the user put the virtual screens, for next time.
             display::track_layout();
+            display::tidy_main();
             let (cable, usb_error) = cabled();
             let scan = Some(Scan {
                 cable,
@@ -267,6 +269,8 @@ pub(crate) struct Settings {
     no_sound: bool,
     /// H.264 at up to 60 fps, even where HEVC and more would work.
     no_hevc: bool,
+    /// A device's virtual screen is the main screen while it is connected.
+    main_screen: bool,
     pub(crate) log_file: bool,
 }
 
@@ -347,6 +351,7 @@ impl Settings {
             command_is_control: !self.command_is_windows_key,
             sound: !self.no_sound,
             hevc: !self.no_hevc,
+            main_screen: self.main_screen,
             display: match self.display {
                 // Strict: without a virtual monitor nothing is streamed, never
                 // the main screen in its place.
@@ -1173,6 +1178,14 @@ impl Ui {
                     ID_REAL_SIZE,
                     "Screens at their &real size (softer picture)",
                 );
+                let extending = self.settings.display == DisplayMode::Extend;
+                let grayed = if extending { MF_STRING } else { MF_GRAYED };
+                add(
+                    menu,
+                    grayed | check(self.settings.main_screen),
+                    ID_MAIN_SCREEN,
+                    "&Use the device as the main screen",
+                );
             }
             add(menu, MF_SEPARATOR, 0, "");
 
@@ -1403,6 +1416,10 @@ impl Ui {
             }
             ID_SOUND => {
                 s.no_sound = !s.no_sound;
+                self.apply();
+            }
+            ID_MAIN_SCREEN if driver::EXTEND => {
+                s.main_screen = !s.main_screen;
                 self.apply();
             }
             ID_HEVC => {
@@ -1757,6 +1774,10 @@ fn show_running() -> bool {
 }
 
 pub fn main() {
+    // Before anything else: the guard is not a second OpenDisplay.
+    if od_windows_sender::main_screen::is_guard() {
+        return;
+    }
     app::set_dpi_awareness();
     // Windows 11 hides a new tray icon behind the ^ button, so a start by
     // hand opens the window (a second start shows the running app's), as

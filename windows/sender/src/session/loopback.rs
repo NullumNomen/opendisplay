@@ -35,9 +35,11 @@ pub struct Displays {
     pub ensure_fails: AtomicBool,
     /// How long `ensure` takes, in ms (attaching and resizing a monitor).
     pub ensure_ms: AtomicU64,
+    /// The next this many releases do not work out (Windows is locked).
+    pub stuck: AtomicUsize,
 }
 
-struct FakeDisplay(Arc<Displays>);
+struct FakeDisplay(Arc<Displays>, bool);
 
 impl DisplayBackend for FakeDisplay {
     fn ensure(&mut self, mode: &OutputMode) -> anyhow::Result<Monitor> {
@@ -62,6 +64,12 @@ impl DisplayBackend for FakeDisplay {
     }
     fn release(&mut self) {
         self.0.releases.fetch_add(1, SeqCst);
+        let stuck = self.0.stuck.load(SeqCst);
+        self.1 = stuck > 0;
+        self.0.stuck.store(stuck.saturating_sub(1), SeqCst);
+    }
+    fn unfinished(&self) -> bool {
+        self.1
     }
     fn name(&self) -> &'static str {
         "fake display"
@@ -156,7 +164,8 @@ impl Sender {
         };
         tweak(&mut opts);
         let (s, d) = (stop.clone(), displays.clone());
-        let handle = std::thread::spawn(move || run(target, Box::new(FakeDisplay(d)), opts, s));
+        let handle =
+            std::thread::spawn(move || run(target, Box::new(FakeDisplay(d, false)), opts, s));
         Self {
             stop,
             displays,
@@ -579,6 +588,9 @@ fn a_slow_link_beyond_the_lan_lowers_the_bitrate_and_a_lan_does_not() {
         assert!(rx.keyframes() >= 1);
         let first = SCRIPT.bitrate.load(SeqCst);
         assert_eq!(first, if beyond { 6_000_000 } else { 9_000_000 });
+        // And no frame may take long there.
+        let limit = SCRIPT.frame_limit.load(SeqCst);
+        assert_eq!(limit, if beyond { 100_000 } else { 0 });
         // What was sent stays in the stack.
         *COUNTERS.lock().unwrap() = stuck;
         SCRIPT.frame_bytes.store(200_000, SeqCst);
@@ -926,6 +938,46 @@ fn hevc_at_120_fps_where_both_ends_can() {
         assert_eq!(announced(&rx), [(expect.0.to_string(), expect.1)]);
         sender.finish().unwrap();
     }
+}
+
+#[test]
+fn a_release_that_fails_is_done_again_until_it_works() {
+    let (l, addr) = listen();
+    let sender = Sender::start_with(at(addr), |o| o.grace = Duration::from_millis(200));
+    let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+    rx.pump(300);
+    sender.displays.stuck.store(1, SeqCst);
+    let before = sender.displays.releases.load(SeqCst);
+    // The device is gone for good, and Windows is locked at that moment.
+    drop(rx);
+    drop(l);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(sender.displays.releases.load(SeqCst), before + 1);
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(sender.displays.releases.load(SeqCst), before + 2);
+    // Done: not again and again. At the end of the run it is tried at once.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(sender.displays.releases.load(SeqCst), before + 2);
+    let displays = sender.displays.clone();
+    displays.stuck.store(1, SeqCst);
+    sender.finish().unwrap();
+    assert_eq!(displays.releases.load(SeqCst), before + 4);
+}
+
+#[test]
+fn input_follows_a_monitor_that_moves_on_the_desktop() {
+    use crate::fake::{display::POSITION, input::AT};
+    let (l, addr) = listen();
+    let sender = Sender::start(at(addr));
+    let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+    rx.pump(400);
+    // Another device's screen is no longer the main one.
+    *POSITION.lock().unwrap() = Some((-320, 40));
+    rx.pump(1300);
+    *POSITION.lock().unwrap() = None;
+    assert_eq!(*AT.lock().unwrap(), (-320, 40));
+    assert!(!rx.closed);
+    sender.finish().unwrap();
 }
 
 #[test]
