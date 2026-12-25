@@ -124,6 +124,12 @@ pub fn output_gpu(device_name: &str) -> Result<Gpu> {
     create_device(&find_output(device_name)?.0)
 }
 
+/// Why nothing can be streamed where Windows draws in software (a server or
+/// a virtual machine, or a GPU whose driver does not run).
+pub const NO_GPU: &str = "no GPU with a graphics driver draws this screen: the sender cannot \
+                          capture it, not even with --software-encoder (it needs a Direct3D 11 \
+                          video device)";
+
 pub fn create_device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
     unsafe {
         let mut device = None;
@@ -139,7 +145,11 @@ pub fn create_device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
             None,
             Some(&mut context),
         )
-        .context("D3D11CreateDevice")?;
+        .map_err(|e| {
+            let unsupported = e.code() == DXGI_ERROR_UNSUPPORTED;
+            let e = anyhow::Error::new(e).context("D3D11CreateDevice");
+            if unsupported { e.context(NO_GPU) } else { e }
+        })?;
         let device: ID3D11Device = device.context("no device")?;
         // Media Foundation uses the device from its own threads.
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {

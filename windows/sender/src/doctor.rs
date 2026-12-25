@@ -117,10 +117,7 @@ pub fn doctor() {
     let _runtime = encoder::Runtime::start();
     let gpus = capture::adapters();
     if gpus.is_empty() {
-        println!(
-            "  no GPU with a graphics driver: the sender cannot capture the screen, not even \
-             with --software-encoder (it needs a Direct3D 11 video device)"
-        );
+        println!("  {}", capture::NO_GPU);
     }
     for (name, luid) in gpus {
         let encoders = encoder::hardware_encoder_names(Codec::H264, luid);
