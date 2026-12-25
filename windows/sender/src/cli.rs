@@ -318,6 +318,9 @@ fn real_main(cli: Cli) -> Result<()> {
             software_encoder,
             hevc,
             fps,
+            quality,
+            buffered,
+            bitrate,
         } => {
             let video = if hevc { Codec::Hevc } else { Codec::H264 };
             let cfg = encoder::EncoderConfig {
@@ -325,9 +328,11 @@ fn real_main(cli: Cli) -> Result<()> {
                 width,
                 height,
                 fps: fps.max(1),
-                bitrate: 8_000_000,
+                bitrate: (bitrate * 1e6) as u32,
                 prefer_software: software_encoder,
                 low_power: false,
+                quality,
+                buffered,
             };
             probe(&display, &cfg, frames, &out)?;
         }

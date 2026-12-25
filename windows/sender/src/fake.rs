@@ -319,6 +319,8 @@ pub mod video {
         pub bitrate: u32,
         pub prefer_software: bool,
         pub low_power: bool,
+        pub quality: Option<u32>,
+        pub buffered: bool,
     }
 
     pub struct Runtime;
@@ -361,6 +363,10 @@ pub mod video {
                 bail!("AcquireNextFrame: access lost");
             }
             Ok(SCRIPT.moving.load(SeqCst))
+        }
+
+        pub fn take_seen(&mut self) -> (u32, u32) {
+            (0, 0)
         }
 
         pub fn have_frame(&self) -> bool {

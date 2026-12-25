@@ -65,6 +65,12 @@ impl Video {
         Ok(matches!(self.cap.grab(timeout_ms)?, Grab::New))
     }
 
+    /// New images since the last call, and the desktop updates they carry:
+    /// more updates than images means some came too fast to be seen.
+    pub fn take_seen(&mut self) -> (u32, u32) {
+        std::mem::take(&mut self.cap.seen)
+    }
+
     /// Whether there is an image to encode yet.
     pub fn have_frame(&self) -> bool {
         self.cap.have_frame

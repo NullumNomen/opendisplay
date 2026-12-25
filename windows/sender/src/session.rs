@@ -647,6 +647,8 @@ impl Pipeline {
                     bitrate: advice.bitrate(),
                     prefer_software: software,
                     low_power,
+                    quality: None,
+                    buffered: false,
                 };
                 let mut pause = Pause::default();
                 while !s.load(Ordering::Relaxed) {
@@ -733,7 +735,7 @@ fn pipeline_loop(
     let mut schedule = crate::rate::Schedule::new(interval, Instant::now());
     let mut dirty = false;
     let mut cap_ms = wall_ms();
-    let (mut frames, mut window) = (0u32, Instant::now());
+    let (mut frames, mut replaced, mut window) = (0u32, 0u32, Instant::now());
     let mut lock_checked = Instant::now();
     // Since when a keyframe is owed (asked for, none out yet), and when it
     // was last forced. An encoder may hold output back or ignore the
@@ -782,11 +784,18 @@ fn pipeline_loop(
             let _ = events.send(Event::PipelineFps(
                 frames as f64 / window.elapsed().as_secs_f64(),
             ));
+            let (images, updates) = video.take_seen();
+            debug!(
+                "capture: {frames} frames from {images} images of {updates} desktop updates; \
+                 {replaced} images replaced before the encoder took them"
+            );
             frames = 0;
+            replaced = 0;
             window = Instant::now();
         }
         let wait = if busy { 0 } else { wait.as_millis().min(50) };
         if video.grab(wait as u32)? {
+            replaced += u32::from(dirty);
             dirty = true;
             cap_ms = wall_ms();
         }

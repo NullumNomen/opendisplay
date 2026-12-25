@@ -293,6 +293,10 @@ pub struct EncoderConfig {
     pub prefer_software: bool,
     /// Battery saver: favour encoder speed (less GPU/CPU time per frame).
     pub low_power: bool,
+    /// Encoder quality against speed, 0 (fastest) to 100; `None`: as usual.
+    pub quality: Option<u32>,
+    /// Let the encoder hold several pictures (its low-latency mode off).
+    pub buffered: bool,
 }
 
 pub struct Encoder {
@@ -647,7 +651,7 @@ impl Encoder {
                 set_codec(
                     c,
                     &CODECAPI_AVLowLatencyMode,
-                    VARIANT::from(true),
+                    VARIANT::from(!cfg.buffered),
                     "low latency",
                 );
                 set_codec(
@@ -676,7 +680,8 @@ impl Encoder {
                     "GOP",
                 );
                 // 0 = fastest (least work), 100 = best quality per bit.
-                let qvs = if cfg.low_power { 0u32 } else { 60 };
+                let usual = if cfg.low_power { 0u32 } else { 60 };
+                let qvs = cfg.quality.unwrap_or(usual);
                 set_codec(
                     c,
                     &CODECAPI_AVEncCommonQualityVsSpeed,

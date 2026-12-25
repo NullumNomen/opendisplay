@@ -174,6 +174,14 @@ pub enum Command {
         hevc: bool,
         #[arg(long, default_value_t = 60)]
         fps: u32,
+        /// Quality against speed, 0 (fastest) to 100 (a stream uses 60).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+        quality: Option<u32>,
+        /// Let the encoder hold several pictures (low-latency mode off).
+        #[arg(long)]
+        buffered: bool,
+        #[arg(long, default_value_t = 8.0, value_name = "Mbit/s")]
+        bitrate: f64,
     },
 }
 

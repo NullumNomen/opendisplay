@@ -187,6 +187,8 @@ pub struct Capturer {
     /// user sees it (IDENTITY for an ordinary screen).
     pub rotation: DXGI_MODE_ROTATION,
     pub have_frame: bool,
+    /// New images, and the desktop updates in them.
+    pub seen: (u32, u32),
 }
 
 fn frame_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
@@ -278,6 +280,7 @@ impl Capturer {
                 height,
                 rotation,
                 have_frame,
+                seen: (0, 0),
             })
         }
     }
@@ -305,6 +308,8 @@ impl Capturer {
                 let tex: ID3D11Texture2D = resource.context("no frame resource")?.cast()?;
                 self.gpu.context.CopyResource(&self.frame, &tex);
                 self.have_frame = true;
+                self.seen.0 += 1;
+                self.seen.1 += info.AccumulatedFrames;
                 Ok(Grab::New)
             })();
             let _ = self.dup.ReleaseFrame();
