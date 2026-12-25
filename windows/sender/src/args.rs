@@ -67,6 +67,10 @@ pub struct RunArgs {
     /// Battery saver: 30 fps cap, lower bitrate, fastest encoder preset.
     #[arg(long)]
     pub battery_saver: bool,
+    /// The Command keys of the receiver's keyboard are Windows keys. Without
+    /// this the left one is Ctrl, so Command-C copies.
+    #[arg(long)]
+    pub command_is_windows_key: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     pub duration: Option<f64>,

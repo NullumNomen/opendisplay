@@ -2,6 +2,10 @@
 
 /// The protocol version this crate implements.
 pub const PV: u32 = 3;
+/// What a sender advertises that also takes the receiver's keyboard, mouse
+/// and trackpad (`control::HardwareInput`): 4 keys and pointer, 5 relative
+/// pointer, 6 trackpad scrolling.
+pub const PV_HARDWARE_INPUT: u32 = 6;
 /// The oldest peer version this implementation still talks to (`welcome.min`).
 pub const MIN_PEER_PV: u32 = 1;
 /// A peer that advertises no `pv` anywhere is protocol 1 (§10).

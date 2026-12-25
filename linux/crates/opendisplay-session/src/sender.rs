@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use opendisplay_proto::control::{
-    ControlMessage, Cursor, CursorImg, Hello, Pencil, Ping, Pong, Proximity, Scroll, StreamConfig,
-    Touch, UpdateRequired, Welcome,
+    ControlMessage, Cursor, CursorImg, HardwareInput, Hello, Pencil, Ping, Pong, Proximity, Scroll,
+    StreamConfig, Touch, UpdateRequired, Welcome,
 };
 use opendisplay_proto::video::{Telemetry, encode_video_frame};
 use opendisplay_proto::{Deframer, encode_frame, version};
@@ -24,6 +24,11 @@ pub struct SenderConfig {
     pub use_cursor_udp: bool,
     /// Give up on UDP if no `cursorAck` arrives within this (§6.3: "a few seconds").
     pub cursor_ack_timeout: Duration,
+    /// Take the receiver's keyboard, mouse and trackpad: announces
+    /// `version::PV_HARDWARE_INPUT` and passes them on as
+    /// [`SenderAction::Hardware`]. Off, they are ignored like any type this
+    /// sender does not know.
+    pub hardware_input: bool,
 }
 
 impl Default for SenderConfig {
@@ -35,6 +40,7 @@ impl Default for SenderConfig {
             liveness_timeout: LIVENESS_TIMEOUT,
             use_cursor_udp: true,
             cursor_ack_timeout: Duration::from_secs(3),
+            hardware_input: false,
         }
     }
 }
@@ -63,7 +69,12 @@ pub enum SenderAction {
     Scroll(Scroll),
     Pencil(Pencil),
     Proximity(Proximity),
+    /// Checked input from the receiver's keyboard, mouse or trackpad. Only
+    /// with [`SenderConfig::hardware_input`].
+    Hardware(HardwareInput),
     Stats(serde_json::Value),
+    /// How the sound arrives (§6.9).
+    AudioStats(serde_json::Value),
     /// Receiver locked; it will come back (§6.1).
     ReceiverSleeping,
     /// Receiver quit for good (§6.1).
@@ -306,7 +317,11 @@ impl SenderSession {
                 self.hello = Some(h.clone());
                 out.push(SenderAction::Hello(h));
                 out.push(self.control(&ControlMessage::Welcome(Welcome {
-                    pv: version::PV,
+                    pv: if self.cfg.hardware_input {
+                        version::PV_HARDWARE_INPUT
+                    } else {
+                        version::PV
+                    },
                     min: self.cfg.min_receiver_pv,
                 })));
                 if self.receiver_pv < self.cfg.min_receiver_pv {
@@ -342,7 +357,18 @@ impl SenderSession {
             ControlMessage::Scroll(s) => out.push(SenderAction::Scroll(s)),
             ControlMessage::Pencil(p) => out.push(SenderAction::Pencil(p)),
             ControlMessage::Proximity(p) => out.push(SenderAction::Proximity(p)),
+            ControlMessage::Key(k) => self.hardware(HardwareInput::Key(k), out),
+            ControlMessage::Pointer(p) => self.hardware(HardwareInput::Pointer(p), out),
+            ControlMessage::PointerRelative(p) => {
+                self.hardware(HardwareInput::PointerRelative(p), out)
+            }
+            ControlMessage::PointerScroll(s) => self.hardware(HardwareInput::PointerScroll(s), out),
+            ControlMessage::TrackpadScroll(s) => {
+                self.hardware(HardwareInput::TrackpadScroll(s), out)
+            }
+            ControlMessage::InputReset => self.hardware(HardwareInput::Reset, out),
             ControlMessage::Stats(v) => out.push(SenderAction::Stats(v)),
+            ControlMessage::AudioStats(v) => out.push(SenderAction::AudioStats(v)),
             ControlMessage::Sleeping => out.push(SenderAction::ReceiverSleeping),
             ControlMessage::Closing => out.push(SenderAction::ReceiverClosing),
             ControlMessage::CursorAck => self.udp_acked = true,
@@ -354,6 +380,15 @@ impl SenderSession {
                 self.counters.control_ignored += 1;
                 self.warn_once(format!("unexpected `{}` from receiver", other.kind()), out);
             }
+        }
+    }
+
+    fn hardware(&mut self, input: HardwareInput, out: &mut Vec<SenderAction>) {
+        if self.cfg.hardware_input && input.valid() {
+            out.push(SenderAction::Hardware(input));
+        } else {
+            self.counters.control_ignored += 1;
+            self.warn_once("ignoring hardware input".into(), out);
         }
     }
 

@@ -86,6 +86,13 @@ pub struct Hello {
         deserialize_with = "lenient_opt_u32"
     )]
     pub cursor_port: Option<u32>,
+    /// UDP port that takes the sender's sound (§6.9).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_opt_u32"
+    )]
+    pub audio_port: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addrs: Option<Vec<String>>,
     #[serde(
@@ -374,6 +381,135 @@ pub struct Proximity {
     pub y: f64,
 }
 
+/// The modifier bits hardware input may carry (UIKit's and AppKit's): Caps
+/// Lock, Shift, Control, Option, Command, numeric pad.
+pub const MODIFIER_MASK: u32 = 0x3f_0000;
+/// The largest step one message may take on an axis.
+const MAX_STEP: f64 = 10_000.0;
+
+fn valid_modifiers(m: u32) -> bool {
+    m & !MODIFIER_MASK == 0
+}
+
+fn valid_step(d: f64) -> bool {
+    d.is_finite() && d.abs() <= MAX_STEP
+}
+
+/// `key` (pv 4): a key of the receiver's keyboard by its USB HID usage.
+/// Neither text nor a layout: the sender's own layout and IME decide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Key {
+    #[serde(deserialize_with = "lenient_u32")]
+    pub code: u32,
+    pub down: bool,
+    #[serde(rename = "mod", deserialize_with = "lenient_u32")]
+    pub modifiers: u32,
+}
+
+/// `pointer` (pv 4): a mouse or trackpad pointer at a normalised position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pointer {
+    pub phase: TouchPhase,
+    pub x: f64,
+    pub y: f64,
+    /// 1 left, 2 right, 3 middle.
+    #[serde(deserialize_with = "lenient_u32")]
+    pub button: u32,
+    #[serde(deserialize_with = "lenient_u32")]
+    pub clicks: u32,
+    #[serde(rename = "mod", deserialize_with = "lenient_u32")]
+    pub modifiers: u32,
+}
+
+/// `pointerRelative` (pv 5): the same by movement, in desktop points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerRelative {
+    pub phase: TouchPhase,
+    pub dx: f64,
+    pub dy: f64,
+    #[serde(deserialize_with = "lenient_u32")]
+    pub button: u32,
+    #[serde(deserialize_with = "lenient_u32")]
+    pub clicks: u32,
+    #[serde(rename = "mod", deserialize_with = "lenient_u32")]
+    pub modifiers: u32,
+}
+
+/// `pointerScroll` (pv 4): a mouse wheel, in the units of `scroll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerScroll {
+    pub dx: f64,
+    pub dy: f64,
+    #[serde(rename = "mod", deserialize_with = "lenient_u32")]
+    pub modifiers: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollPhase {
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+}
+
+/// `trackpadScroll` (pv 6): two fingers on a trackpad, in desktop points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackpadScroll {
+    pub dx: f64,
+    pub dy: f64,
+    #[serde(rename = "mod", deserialize_with = "lenient_u32")]
+    pub modifiers: u32,
+    pub phase: ScrollPhase,
+}
+
+/// Input from a keyboard, mouse or trackpad attached to the receiver, once
+/// validated (`HardwareInput::valid`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HardwareInput {
+    Key(Key),
+    Pointer(Pointer),
+    PointerRelative(PointerRelative),
+    PointerScroll(PointerScroll),
+    TrackpadScroll(TrackpadScroll),
+    /// Let go of everything held.
+    Reset,
+}
+
+impl HardwareInput {
+    /// Whether every field is in the range the protocol allows. A message
+    /// that is not reaches no platform API.
+    pub fn valid(&self) -> bool {
+        let button = |b: u32, clicks: u32| (1..=3).contains(&b) && (1..=3).contains(&clicks);
+        match self {
+            Self::Key(k) => valid_modifiers(k.modifiers),
+            Self::Pointer(p) => {
+                (0.0..=1.0).contains(&p.x)
+                    && (0.0..=1.0).contains(&p.y)
+                    && button(p.button, p.clicks)
+                    && valid_modifiers(p.modifiers)
+            }
+            Self::PointerRelative(p) => {
+                valid_step(p.dx)
+                    && valid_step(p.dy)
+                    && button(p.button, p.clicks)
+                    && valid_modifiers(p.modifiers)
+            }
+            Self::PointerScroll(s) => {
+                valid_step(s.dx) && valid_step(s.dy) && valid_modifiers(s.modifiers)
+            }
+            Self::TrackpadScroll(s) => {
+                let over = matches!(s.phase, ScrollPhase::Ended | ScrollPhase::Cancelled);
+                valid_step(s.dx)
+                    && valid_step(s.dy)
+                    && valid_modifiers(s.modifiers)
+                    && (!over || (s.dx == 0.0 && s.dy == 0.0))
+            }
+            Self::Reset => true,
+        }
+    }
+}
+
 /// `cursor` (§6.2, §6.3): `v` 1 visible / 0 hidden; `s` is the side-channel
 /// sequence number, absent from older senders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,6 +606,22 @@ pub enum ControlMessage {
     Closing,
     #[serde(rename = "cursorAck")]
     CursorAck,
+    // Hardware input: only to a sender whose `welcome.pv` takes it.
+    #[serde(rename = "key")]
+    Key(Key),
+    #[serde(rename = "pointer")]
+    Pointer(Pointer),
+    #[serde(rename = "pointerRelative")]
+    PointerRelative(PointerRelative),
+    #[serde(rename = "pointerScroll")]
+    PointerScroll(PointerScroll),
+    #[serde(rename = "trackpadScroll")]
+    TrackpadScroll(TrackpadScroll),
+    #[serde(rename = "inputReset")]
+    InputReset,
+    /// How the sound arrives (§6.9), for the log.
+    #[serde(rename = "audioStats")]
+    AudioStats(Value),
     // Sender -> receiver (§6.2)
     #[serde(rename = "pong")]
     Pong(Pong),
@@ -525,6 +677,13 @@ impl ControlMessage {
             ControlMessage::Sleeping => "sleeping",
             ControlMessage::Closing => "closing",
             ControlMessage::CursorAck => "cursorAck",
+            ControlMessage::Key(_) => "key",
+            ControlMessage::Pointer(_) => "pointer",
+            ControlMessage::PointerRelative(_) => "pointerRelative",
+            ControlMessage::PointerScroll(_) => "pointerScroll",
+            ControlMessage::TrackpadScroll(_) => "trackpadScroll",
+            ControlMessage::InputReset => "inputReset",
+            ControlMessage::AudioStats(_) => "audioStats",
             ControlMessage::Pong(_) => "pong",
             ControlMessage::Cursor(_) => "cursor",
             ControlMessage::CursorImg(_) => "cursorImg",
@@ -569,6 +728,13 @@ fn is_known_type(kind: &str) -> bool {
             | "sleeping"
             | "closing"
             | "cursorAck"
+            | "key"
+            | "pointer"
+            | "pointerRelative"
+            | "pointerScroll"
+            | "trackpadScroll"
+            | "inputReset"
+            | "audioStats"
             | "pong"
             | "cursor"
             | "cursorImg"
@@ -581,6 +747,43 @@ fn is_known_type(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_input_parses_as_the_ipad_sends_it_and_is_checked() {
+        let input = |json: &str| match ControlMessage::parse(json.as_bytes()) {
+            Ok(ControlMessage::Key(k)) => HardwareInput::Key(k),
+            Ok(ControlMessage::Pointer(p)) => HardwareInput::Pointer(p),
+            Ok(ControlMessage::PointerRelative(p)) => HardwareInput::PointerRelative(p),
+            Ok(ControlMessage::PointerScroll(s)) => HardwareInput::PointerScroll(s),
+            Ok(ControlMessage::TrackpadScroll(s)) => HardwareInput::TrackpadScroll(s),
+            Ok(ControlMessage::InputReset) => HardwareInput::Reset,
+            other => panic!("{json}: {other:?}"),
+        };
+        for good in [
+            r#"{"type":"key","code":4,"down":true,"mod":1048576}"#,
+            r#"{"type":"pointer","phase":"began","x":0.5,"y":1,"button":2,"clicks":1,"mod":0}"#,
+            r#"{"type":"pointerRelative","phase":"moved","dx":-3.5,"dy":2,"button":1,"clicks":1,"mod":0}"#,
+            r#"{"type":"pointerScroll","dx":0,"dy":12,"mod":131072}"#,
+            r#"{"type":"trackpadScroll","dx":0,"dy":-1.25,"mod":0,"phase":"changed"}"#,
+            r#"{"type":"trackpadScroll","dx":0,"dy":0,"mod":0,"phase":"ended"}"#,
+            r#"{"type":"inputReset"}"#,
+        ] {
+            assert!(input(good).valid(), "{good}");
+        }
+        for bad in [
+            r#"{"type":"key","code":4,"down":true,"mod":1}"#,
+            r#"{"type":"pointer","phase":"moved","x":1.01,"y":0,"button":1,"clicks":1,"mod":0}"#,
+            r#"{"type":"pointer","phase":"moved","x":1,"y":0,"button":4,"clicks":1,"mod":0}"#,
+            r#"{"type":"pointerRelative","phase":"moved","dx":10001,"dy":0,"button":1,"clicks":1,"mod":0}"#,
+            r#"{"type":"trackpadScroll","dx":0,"dy":1,"mod":0,"phase":"ended"}"#,
+        ] {
+            assert!(!input(bad).valid(), "{bad}");
+        }
+        assert!(matches!(
+            ControlMessage::parse(br#"{"type":"key","code":-1,"down":true,"mod":0}"#),
+            Err(ControlError::Malformed { .. })
+        ));
+    }
 
     #[test]
     fn parses_official_hello_shapes() {

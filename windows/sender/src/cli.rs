@@ -117,6 +117,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         stay,
         wait,
         battery_saver,
+        command_is_windows_key,
         duration,
     } = args;
     let stop = STOP
@@ -158,6 +159,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         screen: None,
         cable: None,
         sizing: Default::default(),
+        command_is_control: !command_is_windows_key,
     };
     // Without the log, a run that waits (another app's monitors, no
     // driver) would wait without a word.

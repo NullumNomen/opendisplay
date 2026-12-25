@@ -45,6 +45,8 @@ pub struct RunConfig {
     pub cable: Option<String>,
     /// The display size chosen for the receiver (the tray app's Size).
     pub sizing: crate::size::Sizing,
+    /// The receiver's left Command key is Ctrl (see `hardware::stroke`).
+    pub command_is_control: bool,
 }
 
 impl Default for RunConfig {
@@ -66,6 +68,7 @@ impl Default for RunConfig {
             screen: None,
             cable: None,
             sizing: Default::default(),
+            command_is_control: true,
         }
     }
 }
@@ -158,6 +161,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
             power_saving: cfg.battery_saver,
             grace: session::GRACE,
             sizing: cfg.sizing,
+            command_is_control: cfg.command_is_control,
         },
         stop,
     );

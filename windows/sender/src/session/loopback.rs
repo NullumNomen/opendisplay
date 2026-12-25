@@ -149,6 +149,7 @@ impl Sender {
             power_saving: false,
             grace: Duration::from_millis(800),
             sizing: Default::default(),
+            command_is_control: true,
         };
         tweak(&mut opts);
         let (s, d) = (stop.clone(), displays.clone());
@@ -496,6 +497,60 @@ fn a_lock_blanks_the_receiver_and_stops_input() {
     touch(&mut rx, Began);
     rx.pump(100);
     assert!(SCRIPT.input.load(SeqCst) > before);
+    sender.finish().unwrap();
+}
+
+#[test]
+fn the_receivers_keyboard_and_trackpad_act_here_until_the_lock() {
+    use crate::fake::input::take_acts;
+    use crate::hardware::{Act, stroke};
+    use opendisplay_proto::control::{Key, Pointer, TouchPhase};
+    let (l, addr) = listen();
+    let sender = Sender::start(at(addr));
+    let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+    rx.pump(400);
+    let click = |phase| {
+        ControlMessage::Pointer(Pointer {
+            phase,
+            x: 0.5,
+            y: 0.5,
+            button: 2,
+            clicks: 1,
+            modifiers: 0,
+        })
+    };
+    rx.send(&click(TouchPhase::Began));
+    rx.send(&click(TouchPhase::Ended));
+    rx.pump(100);
+    let to = Act::MoveTo { x: 0.5, y: 0.5 };
+    let right = |down| Act::Button { button: 2, down };
+    assert_eq!(take_acts(), [to, right(true), to, right(false)]);
+
+    let a = |down| {
+        ControlMessage::Key(Key {
+            code: 4,
+            down,
+            modifiers: 0,
+        })
+    };
+    let act = |down| Act::Key {
+        stroke: stroke(4, true).unwrap(),
+        down,
+    };
+    rx.send(&a(true));
+    rx.pump(400);
+    let held = take_acts();
+    // After 100 ms, every 20 ms.
+    assert!((8..=20).contains(&held.len()), "{} presses", held.len());
+    assert!(held.iter().all(|k| *k == act(true)));
+    // The lock lets go of it, and it does not repeat onto the lock screen.
+    SCRIPT.locked.store(true, SeqCst);
+    rx.pump(600);
+    let locked = take_acts();
+    assert_eq!(locked.last(), Some(&act(false)));
+    rx.send(&a(true));
+    rx.pump(300);
+    assert_eq!(take_acts(), []);
     sender.finish().unwrap();
 }
 

@@ -77,6 +77,7 @@ impl Script {
         ] {
             b.store(false, SeqCst);
         }
+        input::take_acts();
         self.hz.store(60, SeqCst);
         self.withhold.store(0, SeqCst);
         for n in [
@@ -180,16 +181,48 @@ pub mod display {
 
 pub mod input {
     use super::*;
-    use crate::monitor::Rect;
-    use opendisplay_proto::control::{Pencil, Proximity, Scroll, Touch};
+    use crate::hardware::{Act, Hardware, Repeat};
+    use crate::monitor::Monitor;
+    use opendisplay_proto::control::{HardwareInput, Pencil, Proximity, Scroll, Touch};
+    use std::time::{Duration, Instant};
 
-    pub struct Injector;
+    /// What keyboard and trackpad input did, since the last look.
+    static ACTS: Mutex<Vec<Act>> = Mutex::new(Vec::new());
+
+    pub fn take_acts() -> Vec<Act> {
+        std::mem::take(&mut ACTS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub struct Injector(Hardware);
 
     impl Injector {
-        pub fn new(_: Rect) -> Self {
-            Self
+        pub fn new(_: &Monitor, command_is_control: bool) -> Self {
+            Self(Hardware::new(
+                command_is_control,
+                Repeat {
+                    delay: Duration::from_millis(100),
+                    interval: Duration::from_millis(20),
+                },
+            ))
         }
-        pub fn set_rect(&mut self, _: Rect) {}
+        pub fn set_monitor(&mut self, _: &Monitor) {}
+        fn did(&self, acts: Vec<Act>) {
+            ACTS.lock().unwrap_or_else(|e| e.into_inner()).extend(acts);
+        }
+        pub fn hardware(&mut self, i: &HardwareInput) {
+            SCRIPT.input.fetch_add(1, SeqCst);
+            let acts = self.0.handle(i, Instant::now());
+            self.did(acts);
+        }
+        pub fn due_in(&self) -> Option<Duration> {
+            self.0
+                .deadline()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+        }
+        pub fn tick(&mut self) {
+            let acts = self.0.tick(Instant::now());
+            self.did(acts);
+        }
         pub fn touch(&mut self, _: &Touch) {
             SCRIPT.input.fetch_add(1, SeqCst);
         }
@@ -204,6 +237,8 @@ pub mod input {
         }
         pub fn release(&mut self) {
             SCRIPT.input_released.fetch_add(1, SeqCst);
+            let acts = self.0.release();
+            self.did(acts);
         }
     }
 

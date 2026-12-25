@@ -54,6 +54,7 @@ pub mod doctor;
 pub mod driver;
 #[cfg(windows)]
 pub mod encoder;
+pub mod hardware;
 #[cfg(windows)]
 pub mod input;
 pub mod layout;

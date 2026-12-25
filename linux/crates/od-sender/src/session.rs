@@ -1289,6 +1289,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     SenderAction::Proximity(_) => {}
+                    // Never sent to a sender that does not ask for them.
+                    SenderAction::Hardware(_) | SenderAction::AudioStats(_) => {}
                     SenderAction::Stats(v) => info!("PHONE-STATS {v}"),
                     SenderAction::ReceiverSleeping => info!("receiver sleeping"),
                     SenderAction::ReceiverClosing => return Ok(SessionEnd::ReceiverClosed),

@@ -48,6 +48,8 @@ pub struct Options {
     pub grace: Duration,
     /// The display size chosen for this receiver (`size`).
     pub sizing: Sizing,
+    /// The receiver's left Command key is Ctrl (see `hardware::stroke`).
+    pub command_is_control: bool,
 }
 
 /// A receiver that drops off (cable pulled, Wi-Fi gone) keeps its virtual
@@ -1097,6 +1099,7 @@ fn connection(
     };
     let mut session = SenderSession::new(SenderConfig {
         use_cursor_udp: udp.is_some(),
+        hardware_input: true,
         ..Default::default()
     });
     let force_idr = Arc::new(AtomicBool::new(true));
@@ -1206,7 +1209,8 @@ fn connection(
                 input @ (SenderAction::Touch(_)
                 | SenderAction::Scroll(_)
                 | SenderAction::Pencil(_)
-                | SenderAction::Proximity(_)) => {
+                | SenderAction::Proximity(_)
+                | SenderAction::Hardware(_)) => {
                     let live =
                         pipeline.is_some() && shown && !screen_locked.load(Ordering::Relaxed);
                     if let Some(i) = injector.as_mut().filter(|_| live) {
@@ -1215,11 +1219,13 @@ fn connection(
                             SenderAction::Scroll(s) => i.scroll(&s),
                             SenderAction::Pencil(p) => i.pencil(&p),
                             SenderAction::Proximity(p) => i.proximity(&p),
+                            SenderAction::Hardware(h) => i.hardware(&h),
                             _ => {}
                         }
                     }
                 }
                 SenderAction::Stats(v) => info!("PHONE-STATS {v}"),
+                SenderAction::AudioStats(v) => info!("AUDIO-STATS {v}"),
                 SenderAction::ReceiverSleeping => break 'outer Outcome::Sleeping,
                 SenderAction::ReceiverClosing => break 'outer Outcome::Closing,
                 SenderAction::Close(CloseReason::Timeout) => {
@@ -1256,7 +1262,14 @@ fn connection(
             .deadline()
             .map(|d| d.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_millis(100))
-            .min(Duration::from_millis(100));
+            .min(Duration::from_millis(100))
+            // A held key repeats on time.
+            .min(
+                injector
+                    .as_ref()
+                    .and_then(Injector::due_in)
+                    .unwrap_or(Duration::MAX),
+            );
         let now = clock.now();
         pending = match rx.recv_timeout(timeout) {
             Ok(Event::Bytes(b)) => session.handle(now, SenderEvent::Bytes(&b)),
@@ -1342,8 +1355,8 @@ fn connection(
                 *cursor_rect.lock().unwrap() = monitor.rect;
                 cursor_resend.store(true, Ordering::Relaxed);
                 match injector.as_mut() {
-                    Some(i) => i.set_rect(monitor.rect),
-                    None => injector = Some(Injector::new(monitor.rect)),
+                    Some(i) => i.set_monitor(&monitor),
+                    None => injector = Some(Injector::new(&monitor, opts.command_is_control)),
                 }
                 if cursor_handle.is_none() {
                     let (r, s, st, l, t) = (
@@ -1515,6 +1528,9 @@ fn connection(
             }
             (false, true) => input_released = false,
             _ => {}
+        }
+        if live && let Some(i) = injector.as_mut() {
+            i.tick();
         }
         if lock_checked.elapsed() >= LOCK_POLL {
             lock_checked = Instant::now();
