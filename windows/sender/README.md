@@ -118,6 +118,9 @@ Right-click the icon for the menu:
 | **Battery saver** > Off | Smoothest picture, up to 60 frames per second. |
 | **Battery saver** > On | 30 frames per second and less work for the graphics chip: noticeably longer laptop battery life, the picture stays sharp. |
 | **Battery saver** > Automatic | On while the laptop runs on battery (or Windows' energy saver is on), off when plugged in. |
+| **Left Command key works as Ctrl** | For the iPad's keyboard. Off: both Command keys are Windows keys. |
+| **Play this PC's sound on the device** | Experimental. Over the network, not the cable. |
+| **HEVC, up to 120 fps (experimental)** | Off: H.264 at up to 60 frames per second. Try that if the picture is wrong. |
 | **Start with Windows** | Start OpenDisplay automatically when you sign in, in the notification area without its window. |
 | **Write log file** / **Open log file** | Keep a log for troubleshooting. |
 | **Install virtual display driver...** | Only shown if step 2 is missing. |
@@ -133,6 +136,20 @@ Right-click the icon for the menu:
   you picked).
 - **Touch** moves the mouse: tap to click, drag to drag. **Two fingers** scroll.
   **Apple Pencil** works as a pen, with pressure and tilt.
+- **A keyboard and trackpad on the iPad** type and click on the PC, right
+  click and scrolling included (needs a receiver at pv 6). The left Command
+  key is Ctrl, so Command-C copies; the right one is the Windows key. Windows
+  takes no such input for windows run as administrator, nor Ctrl+Alt+Del and
+  Win+L.
+- **Sound** of the PC plays on the device too, over the network. The PC keeps
+  playing it as well: Windows sends no sound at volume 0 on some outputs, so
+  mute the speakers themselves if the device plays nothing while muted.
+- **Away from home:** with [Tailscale](https://tailscale.com) on both, the
+  device is found when it is not on this network. The bitrate follows the
+  speed of the link there, at up to 60 frames per second.
+- **Up to 120 frames per second** on an iPad Pro, over the local network,
+  when the PC's GPU encodes HEVC. Installed the driver with an earlier
+  version? Run `od-sender install-driver` again for the 120 Hz modes.
 - **Text too small or too big?** Press **Size** next to the device in the
   window. OpenDisplay starts at 200% for Retina screens.
 
@@ -157,7 +174,7 @@ OpenDisplay apps today), so use the cable or a network you trust.
 
 ## For developers
 
-od-sender speaks the OpenDisplay wire protocol (`PROTOCOL.md`, pv 3)
+od-sender speaks the OpenDisplay wire protocol (`PROTOCOL.md`, up to pv 6)
 through the upstream sans-I/O crates, so the stock receiver apps need no changes.
 
 ### Architecture overview
@@ -286,13 +303,18 @@ tray menu, or `--display DISPLAYn` (`od-sender monitors` lists the names).
 | `--software-encoder` | use Microsoft's CPU H.264 encoder instead of the GPU |
 | `--log debug` | verbose logs; receiver telemetry is logged as `PHONE-STATS` |
 | `--battery-saver` | 30 fps cap, 40% lower bitrate, fastest encoder preset, slower cursor polling |
+| `--command-is-windows-key` | the left Command key of the receiver's keyboard is the Windows key, not Ctrl |
+| `--no-sound` | do not play this PC's sound on the receiver |
+| `--no-hevc` | H.264 at up to 60 fps |
 | `--for <seconds>` | stop after a while (scripted tests) |
 
 `od-sender probe --display primary --out probe.h264` captures and encodes
 60 frames to a file without a receiver, to check the capture and encoder, and
 checks every frame against the wire rules a receiver relies on (PROTOCOL.md
 §5.1: 4-byte start codes, SPS and PPS in front of every keyframe, none on
-other frames, a keyframe first); it fails if any frame breaks them.
+other frames, a keyframe first); it fails if any frame breaks them, and says
+how many frames per second the encoder managed. For HEVC at an iPad Pro's
+size: `od-sender probe --hevc --fps 120 --width 2732 --height 2048 --out probe.h265`.
 
 ### How it works
 
@@ -302,10 +324,11 @@ other frames, a keyframe first); it fails if any frame breaks them.
 | Desktop/stream sizing | `opendisplay_session::desktop`, shared with the Linux sender (panel facts, H.264 L5.2 limits, `videoCaps`, 300 ms rotation debounce) |
 | Discovery | mDNS `_opensidecar._tcp` (`mdns-sd`); USB via usbmuxd on `127.0.0.1:27015` (Apple Mobile Device Service) |
 | Capture | DXGI Desktop Duplication (pointer excluded, sent as `cursor`/`cursorImg`) |
-| Encode | D3D11 video processor (scale, BGRA→NV12, BT.709 limited) → Media Foundation H.264 hardware MFT (async, D3D11), Microsoft software MFT as fallback; High profile, low-latency, no B-frames, IDR only on demand, SPS/PPS on every IDR, 4-byte start codes |
-| Flow control | at most 2 encoded frames queued; a slow link lowers the capture rate instead of dropping encoded frames |
+| Encode | D3D11 video processor (scale, BGRA→NV12, BT.709 limited) → Media Foundation HEVC (Main, `src/plan.rs`) or H.264 hardware MFT (async, D3D11); an HEVC encoder that gives no picture is replaced by H.264 for the run, and that by Microsoft's software MFT; High profile, low-latency, no B-frames, IDR only on demand, parameter sets on every IDR, 4-byte start codes |
+| Flow control | at most 2 encoded frames queued; a slow link lowers the capture rate instead of dropping encoded frames. Beyond the LAN (Tailscale) `src/link.rs` sets the bitrate from what TCP says of the link |
+| Sound | WASAPI loopback of the default output → Opus, 10 ms packets, UDP to `hello.audioPort` (§6.9) |
 | Virtual monitor | any IddCx virtual display driver; attach via `SetDisplayConfig` with its path added to the active ones (else `ChangeDisplaySettingsEx`), mode via `ChangeDisplaySettingsEx`, scaling via the (undocumented) DisplayConfig DPI-scale info that Settings uses, detach on session end |
-| Input | `SetCursorPos` + `SendInput` (touch, wheel), `InjectSyntheticPointerInput` `PT_PEN` (Pencil) |
+| Input | `SetCursorPos` + `SendInput` (touch, wheel, the receiver's keyboard as scan codes), `InjectSyntheticPointerInput` `PT_PEN` (Pencil) |
 | Battery saver | `desktop.max_fps` capped at 30, bitrate x0.6, `CODECAPI_AVEncCommonQualityVsSpeed` 0, cursor polled every 16 ms; the tray's Automatic mode follows `GetSystemPowerStatus` (on battery or energy saver) and `WM_POWERBROADCAST` |
 
 ### Building
@@ -326,9 +349,9 @@ The results are `OpenDisplay.exe` and `od-sender.exe` in
 - The UDP cursor side channel (§6.3) has not been acknowledged by the iPad in
   testing, so cursor positions fall back to TCP, as the spec requires. Over
   Wi-Fi the pointer can then lag behind large frames.
-- No HEVC yet (`videoCaps` HEVC is ignored; H.264 is always offered by receivers).
+- HEVC, 120 fps, sound, the receiver's keyboard and Tailscale are tested on simulated Windows only so far.
 - The bundled virtual display driver (MTT VDD 25.7.23) silently creates no monitor beyond ~85 modes, so
-  `src/modes.rs` keeps the list at most 84 (one per desktop size at 60 Hz), and a
+  `src/modes.rs` keeps the list at most 84 (one per desktop size at 60 Hz, and 120 Hz ones for iPads Pro), and a
   unit test checks it.
 - Per-monitor scaling uses an undocumented Windows interface. If a future
   Windows changes it, a warning is logged and the monitor keeps its scaling.
