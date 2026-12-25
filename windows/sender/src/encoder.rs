@@ -680,7 +680,7 @@ impl Encoder {
                     "GOP",
                 );
                 // 0 = fastest (least work), 100 = best quality per bit.
-                let usual = if cfg.low_power { 0u32 } else { 60 };
+                let usual = crate::rate::quality(cfg.fps, cfg.low_power);
                 let qvs = cfg.quality.unwrap_or(usual);
                 set_codec(
                     c,

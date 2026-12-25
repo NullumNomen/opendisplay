@@ -20,12 +20,23 @@ pub fn stream_fps(plan: u32, refresh: Option<u32>, encoder: Option<u32>) -> u32 
 /// Most pictures in the encoder at a time.
 pub const MAX_OVERLAP: usize = 3;
 
-/// Pictures that may be in the encoder at a time at `fps`. An integrated
-/// GPU takes about 17 ms for an iPad Pro's picture but works on several at
-/// once (measured on an Intel N97: 60 fps one by one, 124 overlapped). Each
-/// still comes out as soon as it is done, so overlapping adds no delay.
+/// Pictures that may be in the encoder at a time at `fps`. An encoder that
+/// takes the next one before it gives the last (Intel's does not, in its
+/// low-latency mode) keeps up better, and each still comes out as soon as it
+/// is done.
 pub fn overlap(fps: u32) -> usize {
     if fps > 60 { MAX_OVERLAP } else { 2 }
+}
+
+/// The encoder's quality against speed, 0 (fastest) to 100. Measured on an
+/// Intel N97 in HEVC at an iPad Pro's size: 80 fps and 11.6 ms a picture at
+/// 60, 108 fps and 8.4 ms at 30, no better at 0.
+pub fn quality(fps: u32, low_power: bool) -> u32 {
+    match (low_power, fps > 60) {
+        (true, _) => 0,
+        (false, true) => 30,
+        (false, false) => 60,
+    }
 }
 
 /// The frame rate cap as a schedule, not a pause after each frame. A

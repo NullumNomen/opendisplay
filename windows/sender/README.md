@@ -350,7 +350,7 @@ The results are `OpenDisplay.exe` and `od-sender.exe` in
 - The UDP cursor side channel (§6.3) has not been acknowledged by the iPad in
   testing, so cursor positions fall back to TCP, as the spec requires. Over
   Wi-Fi the pointer can then lag behind large frames.
-- HEVC, 120 fps, sound, the receiver's keyboard and Tailscale are tested on simulated Windows only so far.
+- Capture, HEVC and H.264 encoding and the receiver's keyboard ran on one real PC (Intel N97) so far, against a test receiver. An iPad Pro's full size reaches about 108 fps there, not 120. Sound, the 120 Hz virtual monitor and Tailscale are untested on a real PC.
 - The bundled virtual display driver (MTT VDD 25.7.23) silently creates no monitor beyond ~85 modes, so
   `src/modes.rs` keeps the list at most 84 (one per desktop size at 60 Hz, and 120 Hz ones for iPads Pro), and a
   unit test checks it.
