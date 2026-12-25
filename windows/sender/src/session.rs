@@ -11,14 +11,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use opendisplay_proto::control::{CursorImg, Ping, StreamConfig};
+use opendisplay_proto::control::{CursorImg, Hello, Ping, StreamConfig};
 use opendisplay_session::sender::{SenderAction, SenderConfig, SenderEvent, SenderSession};
 use opendisplay_session::{CloseReason, Now};
 use tracing::{debug, error, info, warn};
 
+use crate::annexb::{Codec, EncoderTrouble};
 use crate::console;
 use crate::cursor::{self, CursorPos};
-use crate::desktop::{self, DesktopOptions, DesktopPlan, HELLO_DEBOUNCE, OutputMode};
+use crate::desktop::{DesktopOptions, DesktopPlan, HELLO_DEBOUNCE, HEVC, OutputMode};
 use crate::discover::{self, Cable, Net, Target};
 use crate::input::Injector;
 use crate::link::{self, Advice, Link};
@@ -58,6 +59,8 @@ pub struct Options {
     pub follow_link: fn(IpAddr) -> bool,
     /// Play this PC's sound on a receiver that can.
     pub sound: bool,
+    /// Send HEVC, and with it up to 120 fps, where both ends can.
+    pub hevc: bool,
 }
 
 /// A receiver that drops off (cable pulled, Wi-Fi gone) keeps its virtual
@@ -139,7 +142,11 @@ enum Event {
     /// the receiver must drop this session rather than keep showing it.
     LockUncovered,
     /// Capture or encoding stopped working; why. The pipeline has ended.
-    PipelineFailed(String),
+    PipelineFailed {
+        why: String,
+        /// The encoder, not the capture (`EncoderTrouble`).
+        encoder: bool,
+    },
     /// Windows was unlocked: the display may have changed meanwhile (mode,
     /// position, refresh), so it is prepared again. The pipeline has ended.
     Resumed,
@@ -223,6 +230,8 @@ pub fn run(
     let keeper = Keeper::start(backend.clone(), opts.grace);
     let release = || keeper.release();
     let clock = Clock(Instant::now());
+    // The HEVC encoder failed: H.264 for the rest of this run.
+    let hevc_broke = AtomicBool::new(false);
     let mut failures = 0u32;
     let mut usb_gate = UsbGate::default();
     // Sessions in a row that gave up on capture without a keyframe out.
@@ -381,6 +390,7 @@ pub fn run(
             &backend,
             &keeper,
             &opts,
+            &hevc_broke,
             &stop,
             &mut rival,
             &mut greeted,
@@ -599,6 +609,7 @@ impl Pipeline {
     #[allow(clippy::too_many_arguments)]
     fn start(
         device_name: String,
+        video: Codec,
         width: u32,
         height: u32,
         fps: u32,
@@ -619,11 +630,15 @@ impl Pipeline {
                 let _runtime = match video::Runtime::start() {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = events.send(Event::PipelineFailed(format!("{e:#}")));
+                        let _ = events.send(Event::PipelineFailed {
+                            why: format!("{e:#}"),
+                            encoder: false,
+                        });
                         return;
                     }
                 };
                 let cfg = EncoderConfig {
+                    video,
                     width,
                     height,
                     fps,
@@ -670,7 +685,11 @@ impl Pipeline {
                                 // Duplication fails when the secure desktop
                                 // comes up; the next step pauses.
                                 if !console::screen_locked() {
-                                    let _ = events.send(Event::PipelineFailed(format!("{e:#}")));
+                                    let encoder = e.downcast_ref::<EncoderTrouble>().is_some();
+                                    let _ = events.send(Event::PipelineFailed {
+                                        why: format!("{e:#}"),
+                                        encoder,
+                                    });
                                     return;
                                 }
                             }
@@ -745,7 +764,8 @@ fn pipeline_loop(
             forced = None;
         }
         if owed.is_some_and(|t| t.elapsed() >= KEYFRAME_TIMEOUT) {
-            anyhow::bail!("the encoder gave no keyframe within {KEYFRAME_TIMEOUT:?}");
+            return Err(anyhow::anyhow!("no keyframe within {KEYFRAME_TIMEOUT:?}")
+                .context(EncoderTrouble(cfg.video)));
         }
         // While one is owed the held image is submitted again each frame.
         let now = Instant::now();
@@ -1034,6 +1054,7 @@ fn connection(
     backend: &SharedDisplay,
     keeper: &Keeper,
     opts: &Options,
+    hevc_broke: &AtomicBool,
     stop: &AtomicBool,
     rival: &mut bool,
     greeted: &mut Option<Option<String>>,
@@ -1151,6 +1172,20 @@ fn connection(
     let mut announced: Option<StreamConfig> = None;
     // Pipeline failures since the last keyframe went out.
     let mut failures = 0u32;
+    // What the receiver last said, and what to plan for it.
+    let mut said: Option<Hello> = None;
+    let mut limits = opts.desktop;
+    if follow {
+        let cap = limits.max_fps.unwrap_or(link::MAX_FPS);
+        limits.max_fps = Some(cap.min(link::MAX_FPS));
+    }
+    let plan_for = |h: &Hello| {
+        let hevc = opts.hevc
+            && !opts.software_encoder
+            && !hevc_broke.load(Ordering::Relaxed)
+            && video::encodes_hevc();
+        crate::plan::plan(h, &limits, hevc)
+    };
     // Reported once the first keyframe is written.
     let mut streaming: Option<Status> = None;
 
@@ -1225,12 +1260,9 @@ fn connection(
                             }
                         }
                     }
-                    let mut wanted = opts.desktop;
-                    if follow {
-                        let cap = wanted.max_fps.unwrap_or(link::MAX_FPS);
-                        wanted.max_fps = Some(cap.min(link::MAX_FPS));
-                    }
-                    match desktop::plan(&h, &wanted) {
+                    let planned = plan_for(&h);
+                    said = Some(h);
+                    match planned {
                         Ok(p) => {
                             info!("plan: {p}");
                             // Other capabilities (a smaller decoder, say):
@@ -1404,7 +1436,7 @@ fn connection(
                 });
                 // Announced once the encoder says what rate it really runs at.
                 let cfg = StreamConfig {
-                    codec: desktop::H264.into(),
+                    codec: plan.stream.codec.into(),
                     width: sw,
                     height: sh,
                     frames_per_second: fps,
@@ -1437,6 +1469,7 @@ fn connection(
                 pipelines += 1;
                 pipeline = Some(Pipeline::start(
                     monitor.device_name.clone(),
+                    crate::plan::codec(&plan),
                     sw,
                     sh,
                     fps,
@@ -1455,8 +1488,20 @@ fn connection(
                 break Outcome::Lost;
             }
             Ok(Event::LockUncovered) => break Outcome::Locked,
-            Ok(Event::PipelineFailed(why)) => {
+            Ok(Event::PipelineFailed { why, encoder }) => {
                 drop(pipeline.take());
+                // HEVC that never gave this receiver a picture: H.264 may.
+                let hevc = stream_cfg.as_ref().is_some_and(|c| c.codec == HEVC);
+                if encoder && hevc && !shown {
+                    hevc_broke.store(true, Ordering::Relaxed);
+                    if let Some(Ok(p)) = said.as_ref().map(plan_for) {
+                        warn!("{why}; using H.264 instead");
+                        info!("plan: {p}");
+                        plans.hello(p, Instant::now());
+                        plans.stopped(Instant::now());
+                        continue;
+                    }
+                }
                 failures += 1;
                 if failures >= MAX_PIPELINE_FAILURES {
                     error!("capture/encode: {why}; giving up");
@@ -1657,10 +1702,10 @@ mod tests {
             panic!("{json}")
         };
         let opts = DesktopOptions {
-            scale: desktop::ScalePolicy::Mac,
+            scale: crate::desktop::ScalePolicy::Mac,
             max_fps: None,
         };
-        desktop::plan(&h, &opts).unwrap()
+        crate::desktop::plan(&h, &opts).unwrap()
     }
 
     #[test]

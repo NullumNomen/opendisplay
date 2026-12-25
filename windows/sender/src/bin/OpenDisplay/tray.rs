@@ -64,6 +64,7 @@ const ID_RECONNECT: usize = 35;
 const ID_RECEIVER: usize = 200;
 const ID_COMMAND_KEY: usize = 38;
 const ID_SOUND: usize = 39;
+const ID_HEVC: usize = 45;
 const ID_QUIT: usize = 99;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -264,6 +265,8 @@ pub(crate) struct Settings {
     command_is_windows_key: bool,
     /// Keep this PC's sound off the devices.
     no_sound: bool,
+    /// H.264 at up to 60 fps, even where HEVC and more would work.
+    no_hevc: bool,
     pub(crate) log_file: bool,
 }
 
@@ -343,6 +346,7 @@ impl Settings {
             sizing: self.sizing(&dial.key),
             command_is_control: !self.command_is_windows_key,
             sound: !self.no_sound,
+            hevc: !self.no_hevc,
             display: match self.display {
                 // Strict: without a virtual monitor nothing is streamed, never
                 // the main screen in its place.
@@ -1283,6 +1287,12 @@ impl Ui {
             );
             add(
                 menu,
+                MF_STRING | check(!self.settings.no_hevc),
+                ID_HEVC,
+                "&HEVC, up to 120 fps (experimental)",
+            );
+            add(
+                menu,
                 MF_STRING | check(autostart_enabled()),
                 ID_AUTOSTART,
                 "&Start with Windows",
@@ -1393,6 +1403,10 @@ impl Ui {
             }
             ID_SOUND => {
                 s.no_sound = !s.no_sound;
+                self.apply();
+            }
+            ID_HEVC => {
+                s.no_hevc = !s.no_hevc;
                 self.apply();
             }
             ID_COMMAND_KEY => {

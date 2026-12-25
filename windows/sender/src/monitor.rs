@@ -276,6 +276,10 @@ pub trait Screens: Send {
     /// `loud` logs failures as warnings.
     fn attach(&self, device_path: &str, mode: &OutputMode, loud: bool);
     fn modes(&self, device_name: &str) -> Vec<(u32, u32, u32)>;
+    /// The rate the monitor runs at, if known.
+    fn refresh_hz(&self, _device_name: &str) -> Option<u32> {
+        None
+    }
     fn set_mode(&self, device_name: &str, w: u32, h: u32, hz: u32) -> Result<()>;
     /// Give several monitors their modes, (name, (width, height, hz)), in
     /// one change of the display configuration where that can be done.
@@ -555,7 +559,8 @@ impl<S: Screens> DisplayBackend for VirtualMonitor<S> {
             _ => {}
         }
         let name = self.current()?.device_name;
-        let Some((w, h)) = best_mode(&self.screens.modes(&name), mode.width, mode.height) else {
+        let modes = self.screens.modes(&name);
+        let Some((w, h)) = best_mode(&modes, mode.width, mode.height) else {
             bail!("{name} reports no modes");
         };
         if (w, h) != (mode.width, mode.height) {
@@ -569,7 +574,14 @@ impl<S: Screens> DisplayBackend for VirtualMonitor<S> {
         let percent = (mode.scale * 100.0).round() as u32;
         let now = self.current()?;
         if let Some(t) = self.target.clone() {
-            if joined || now.size() != (w, h) {
+            // Another rate alone (120 fps turned on or off, say) counts only
+            // if the driver has it: asking for one it lacks changes nothing.
+            let other_rate = modes.contains(&(w, h, mode.hz))
+                && self
+                    .screens
+                    .refresh_hz(&now.device_name)
+                    .is_some_and(|hz| hz != mode.hz);
+            if joined || now.size() != (w, h) || other_rate {
                 self.set_mode(&t, &now.device_name, (w, h, mode.hz))?;
             }
             let mut wanted = self.claims.wanted();

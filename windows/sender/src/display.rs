@@ -735,6 +735,9 @@ impl Screens for Win32 {
     fn modes(&self, device_name: &str) -> Vec<(u32, u32, u32)> {
         modes(device_name)
     }
+    fn refresh_hz(&self, device_name: &str) -> Option<u32> {
+        refresh_hz(device_name)
+    }
     fn set_mode(&self, device_name: &str, w: u32, h: u32, hz: u32) -> Result<()> {
         set_modes(&[(device_name.to_string(), (w, h, hz))])
     }

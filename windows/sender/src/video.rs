@@ -1,22 +1,24 @@
-//! One monitor's picture as H.264: Desktop Duplication -> GPU colour
+//! One monitor's picture as H.264 or HEVC: Desktop Duplication -> GPU colour
 //! conversion -> Media Foundation encoder. The session drives it through this
 //! small surface (tests stand in for it with `fake::video`).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 
-use crate::annexb::Encoded;
+use crate::annexb::{Codec, Encoded, EncoderTrouble};
 use crate::capture::{self, Capturer, Gpu, Grab};
-use crate::encoder::{Converter, Encoder};
+use crate::encoder::{Converter, Encoder, hardware_encoder_names};
 pub use crate::encoder::{EncoderConfig, SOFTWARE_MAX_FPS};
 
 pub struct Video {
     cap: Capturer,
     conv: Converter,
     enc: Encoder,
+    codec: Codec,
     /// The rate the encoder runs at (the software encoder caps it).
     pub fps: u32,
 }
@@ -35,7 +37,7 @@ impl Video {
             cap.rotation,
         )?;
         warn_if_discrete(&cap.gpu);
-        let enc = Encoder::new(&cap.gpu, cfg)?;
+        let enc = Encoder::new(&cap.gpu, cfg).context(EncoderTrouble(cfg.video))?;
         info!(
             "capturing {device_name} {}x{} on {} -> {} {}x{} @{} {:.1} Mbit/s",
             cap.width,
@@ -52,6 +54,7 @@ impl Video {
             cap,
             conv,
             enc,
+            codec: cfg.video,
         })
     }
 
@@ -69,7 +72,9 @@ impl Video {
     /// Encode the latest image; the access units the encoder gave back.
     pub fn encode(&mut self, idr: bool) -> Result<Vec<Encoded>> {
         let nv12 = self.conv.convert(&self.cap.frame)?;
-        self.enc.encode(&nv12, idr)
+        self.enc
+            .encode(&nv12, idr)
+            .context(EncoderTrouble(self.codec))
     }
 
     /// Spend `bitrate` from the next frame on.
@@ -82,6 +87,24 @@ impl Video {
     pub fn wants_keyframe(&mut self) -> bool {
         self.enc.take_wants_keyframe()
     }
+}
+
+/// Whether a GPU of this PC encodes HEVC. Asked of Windows once.
+pub fn encodes_hevc() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    // On a thread of its own: Media Foundation needs COM on the asking one.
+    *ANSWER.get_or_init(|| {
+        std::thread::spawn(|| {
+            let Ok(_runtime) = Runtime::start() else {
+                return false;
+            };
+            capture::adapters()
+                .iter()
+                .any(|(_, luid)| !hardware_encoder_names(Codec::Hevc, *luid).is_empty())
+        })
+        .join()
+        .unwrap_or(false)
+    })
 }
 
 /// Encode a black picture at the stream size on the GPU that scans out

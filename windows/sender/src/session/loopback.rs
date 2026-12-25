@@ -152,6 +152,7 @@ impl Sender {
             command_is_control: true,
             follow_link: crate::link::leaves_the_lan,
             sound: true,
+            hevc: true,
         };
         tweak(&mut opts);
         let (s, d) = (stop.clone(), displays.clone());
@@ -883,6 +884,68 @@ fn an_ignored_keyframe_request_rebuilds_the_encoder() {
         "from a new encoder"
     );
     assert!(!rx.closed);
+    sender.finish().unwrap();
+}
+
+/// A 120 Hz receiver that takes 120 fps in HEVC.
+fn fast_hello() -> Hello {
+    let mut h = hello("A");
+    h.display_max_frame_rate = Some(120);
+    let mut hevc = caps("hevc", None, None).unwrap();
+    hevc[0].max_frame_rate = Some(120);
+    h.video_caps.as_mut().unwrap().extend(hevc);
+    h
+}
+
+/// The (codec, fps) of each `streamConfig`.
+fn announced(rx: &Rx) -> Vec<(String, u32)> {
+    let one = |a: &ReceiverAction| match a {
+        ReceiverAction::StreamConfig(c) => Some((c.codec.clone(), c.frames_per_second)),
+        _ => None,
+    };
+    rx.actions.iter().filter_map(one).collect()
+}
+
+#[test]
+fn hevc_at_120_fps_where_both_ends_can() {
+    for (pc, wanted, hz, expect) in [
+        (true, true, 120, ("hevc", 120)),
+        // The driver has no 120 Hz mode yet.
+        (true, true, 60, ("hevc", 60)),
+        (false, true, 120, ("h264", 60)),
+        (true, false, 120, ("h264", 60)),
+    ] {
+        let (l, addr) = listen();
+        let sender = Sender::start_with(at(addr), |o| {
+            o.hevc = wanted;
+            SCRIPT.hevc.store(pc, SeqCst);
+            SCRIPT.hz.store(hz, SeqCst);
+        });
+        let mut rx = Rx::accept(&l, fast_hello(), Duration::from_secs(3)).expect("a dial");
+        rx.pump(400);
+        assert_eq!(announced(&rx), [(expect.0.to_string(), expect.1)]);
+        sender.finish().unwrap();
+    }
+}
+
+#[test]
+fn an_hevc_encoder_that_fails_gives_way_to_h264_for_good() {
+    let (l, addr) = listen();
+    let sender = Sender::start_with(at(addr), |_| {
+        SCRIPT.hevc.store(true, SeqCst);
+        SCRIPT.hevc_fails.store(true, SeqCst);
+    });
+    let mut rx = Rx::accept(&l, fast_hello(), Duration::from_secs(3)).expect("a dial");
+    rx.pump(1200);
+    assert!(rx.keyframes() >= 1);
+    assert_eq!(announced(&rx), [("h264".to_string(), 60)]);
+    let opens = SCRIPT.opens.load(SeqCst);
+    assert_eq!(opens, 2, "HEVC once, then H.264");
+    // The next session does not try it again.
+    drop(rx);
+    let mut rx = Rx::accept(&l, fast_hello(), Duration::from_secs(5)).expect("a redial");
+    rx.pump(600);
+    assert_eq!(SCRIPT.opens.load(SeqCst), opens + 1);
     sender.finish().unwrap();
 }
 

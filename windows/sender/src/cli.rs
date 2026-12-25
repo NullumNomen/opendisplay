@@ -1,5 +1,6 @@
 //! The `od-sender` commands.
 
+use annexb::Codec;
 use od_windows_sender::app::{self, RunConfig, SingleInstance};
 use od_windows_sender::{
     adb, annexb, capture, desktop, discover, display, driver, encoder, monitor, session, tailscale,
@@ -120,6 +121,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         battery_saver,
         command_is_windows_key,
         no_sound,
+        no_hevc,
         duration,
     } = args;
     let stop = STOP
@@ -163,6 +165,7 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         sizing: Default::default(),
         command_is_control: !command_is_windows_key,
         sound: !no_sound,
+        hevc: !no_hevc,
     };
     // Without the log, a run that waits (another app's monitors, no
     // driver) would wait without a word.
@@ -313,8 +316,20 @@ fn real_main(cli: Cli) -> Result<()> {
             frames,
             out,
             software_encoder,
+            hevc,
+            fps,
         } => {
-            probe(&display, width, height, frames, &out, software_encoder)?;
+            let video = if hevc { Codec::Hevc } else { Codec::H264 };
+            let cfg = encoder::EncoderConfig {
+                video,
+                width,
+                height,
+                fps: fps.max(1),
+                bitrate: 8_000_000,
+                prefer_software: software_encoder,
+                low_power: false,
+            };
+            probe(&display, &cfg, frames, &out)?;
         }
     }
     Ok(())
@@ -411,14 +426,10 @@ fn screenshot(display: &str, out: &str) -> Result<()> {
     Ok(())
 }
 
-fn probe(
-    display: &str,
-    width: u32,
-    height: u32,
-    frames: u32,
-    out: &str,
-    software: bool,
-) -> Result<()> {
+fn probe(display: &str, cfg: &encoder::EncoderConfig, frames: u32, out: &str) -> Result<()> {
+    let encoder::EncoderConfig {
+        width, height, fps, ..
+    } = *cfg;
     let _runtime = encoder::Runtime::start()?;
     let monitor =
         ExistingMonitor::new(app::monitor_source(display), false).ensure(&desktop::OutputMode {
@@ -434,20 +445,10 @@ fn probe(
         cap.height,
         width,
         height,
-        60,
+        fps,
         cap.rotation,
     )?;
-    let mut enc = encoder::Encoder::new(
-        &cap.gpu,
-        &encoder::EncoderConfig {
-            width,
-            height,
-            fps: 60,
-            bitrate: 8_000_000,
-            prefer_software: software,
-            low_power: false,
-        },
-    )?;
+    let mut enc = encoder::Encoder::new(&cap.gpu, cfg)?;
     println!(
         "capturing {} ({}x{}) with {}",
         monitor.device_name, cap.width, cap.height, enc.name
@@ -456,6 +457,7 @@ fn probe(
     let (mut n, mut bytes, mut idrs) = (0u32, 0usize, 0u32);
     // Frames that break PROTOCOL.md §5.1, checked as a receiver would.
     let (mut emitted, mut bad, mut dropped) = (0u32, 0u32, 0u32);
+    let mut spent = Duration::ZERO;
     let start = Instant::now();
     while n < frames {
         cap.grab(20)?;
@@ -467,8 +469,11 @@ fn probe(
         }
         let nv12 = conv.convert(&cap.frame)?;
         // An IDR first and every 30 frames, to exercise forced keyframes.
-        for e in enc.encode(&nv12, n % 30 == 0)? {
-            let mut problems = annexb::problems(&e.annexb);
+        let began = Instant::now();
+        let encoded = enc.encode(&nv12, n % 30 == 0)?;
+        spent += began.elapsed();
+        for e in encoded {
+            let mut problems = annexb::problems(cfg.video, &e.annexb);
             if emitted == 0 && !e.idr {
                 problems.push("is the first frame but not a keyframe");
             }
@@ -491,6 +496,14 @@ fn probe(
     println!(
         "wrote {out}: {n} frames, {idrs} IDR, {bytes} bytes in {:.2}s",
         start.elapsed().as_secs_f64()
+    );
+    println!(
+        "{} {}x{}: {:.1} ms a frame on average, about {:.0} fps at most",
+        cfg.video,
+        width,
+        height,
+        spent.as_secs_f64() * 1000.0 / n as f64,
+        n as f64 / spent.as_secs_f64().max(1e-6)
     );
     if dropped > 0 {
         println!("{dropped} outputs could not be made to follow PROTOCOL.md §5.1 and were dropped");

@@ -20,6 +20,9 @@ pub struct Script {
     pub hz: AtomicU32,
     /// `Video::open` fails (the monitor's output is gone).
     pub open_fails: AtomicBool,
+    /// This PC has a hardware HEVC encoder, and it fails to start.
+    pub hevc: AtomicBool,
+    pub hevc_fails: AtomicBool,
     /// `Video::grab` fails (Desktop Duplication lost access).
     pub grab_fails: AtomicBool,
     /// Capture never gets a first image of the screen.
@@ -49,6 +52,8 @@ pub static SCRIPT: Script = Script {
     inactive: AtomicBool::new(false),
     hz: AtomicU32::new(60),
     open_fails: AtomicBool::new(false),
+    hevc: AtomicBool::new(false),
+    hevc_fails: AtomicBool::new(false),
     grab_fails: AtomicBool::new(false),
     no_image: AtomicBool::new(false),
     withhold: AtomicU32::new(0),
@@ -73,6 +78,8 @@ impl Script {
             &self.locked,
             &self.inactive,
             &self.open_fails,
+            &self.hevc,
+            &self.hevc_fails,
             &self.grab_fails,
             &self.no_image,
             &self.ignore_force,
@@ -290,13 +297,14 @@ pub mod input {
 
 pub mod video {
     use super::*;
-    use crate::annexb::Encoded;
-    use anyhow::{Result, bail};
+    use crate::annexb::{Codec, Encoded, EncoderTrouble};
+    use anyhow::{Result, anyhow, bail};
 
     pub const SOFTWARE_MAX_FPS: u32 = 30;
 
     #[derive(Clone, Copy)]
     pub struct EncoderConfig {
+        pub video: Codec,
         pub width: u32,
         pub height: u32,
         pub fps: u32,
@@ -325,6 +333,9 @@ pub mod video {
             SCRIPT.bitrate.store(cfg.bitrate, SeqCst);
             if SCRIPT.open_fails.load(SeqCst) {
                 bail!("no DXGI output");
+            }
+            if cfg.video == Codec::Hevc && SCRIPT.hevc_fails.load(SeqCst) {
+                return Err(anyhow!("SetOutputType").context(EncoderTrouble(Codec::Hevc)));
             }
             Ok(Self {
                 fps: cfg.fps,
@@ -368,6 +379,10 @@ pub mod video {
                 idr: keyframe,
             }])
         }
+    }
+
+    pub fn encodes_hevc() -> bool {
+        SCRIPT.hevc.load(SeqCst)
     }
 
     pub fn black_keyframe(_: &str, cfg: &EncoderConfig) -> Result<(u32, Vec<Encoded>)> {

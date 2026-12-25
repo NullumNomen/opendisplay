@@ -63,6 +63,7 @@ pub mod link;
 pub mod modes;
 pub mod monitor;
 pub mod pause;
+pub mod plan;
 pub mod rate;
 pub mod redial;
 #[cfg(any(windows, test))]

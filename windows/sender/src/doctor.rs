@@ -3,6 +3,7 @@
 //! panel of PR 134's .NET sender (ayufan, `DependencyDiagnostics.cs`) and the
 //! Linux sender's `doctor`.
 
+use crate::annexb::Codec;
 use crate::{adb, capture, display, driver, encoder, modes, usbmux};
 
 pub fn doctor() {
@@ -59,7 +60,15 @@ pub fn doctor() {
                     path.display()
                 ),
             }
-            if have.len() > modes::MAX_MODES {
+            let all = modes::parse_modes(&xml);
+            println!(
+                "  120 Hz: {}",
+                match all.iter().filter(|m| m.2 >= modes::FAST_HZ).count() {
+                    0 => "no mode; run `od-sender install-driver` for more than 60 fps".into(),
+                    n => format!("{n} of the modes"),
+                }
+            );
+            if all.len() > modes::MAX_MODES {
                 println!(
                     "  modes: over {}: the driver creates no monitor",
                     modes::MAX_MODES
@@ -104,7 +113,7 @@ pub fn doctor() {
         None => println!("  Android: no adb; install Android platform-tools for USB"),
     }
 
-    println!("\nGPUs and their H.264 encoders (capture always needs a GPU):");
+    println!("\nGPUs and their hardware encoders (capture always needs a GPU):");
     let _runtime = encoder::Runtime::start();
     let gpus = capture::adapters();
     if gpus.is_empty() {
@@ -114,11 +123,15 @@ pub fn doctor() {
         );
     }
     for (name, luid) in gpus {
-        let encoders = encoder::hardware_encoder_names(luid);
+        let encoders = encoder::hardware_encoder_names(Codec::H264, luid);
         if encoders.is_empty() {
             println!("  {name}: no hardware encoder (CPU encoding, 30 fps at most)");
         } else {
             println!("  {name}: {}", encoders.join(", "));
+        }
+        match encoder::hardware_encoder_names(Codec::Hevc, luid) {
+            none if none.is_empty() => println!("  {name}: no HEVC, so 60 fps at most"),
+            hevc => println!("  {name}: HEVC, up to 120 fps: {}", hevc.join(", ")),
         }
     }
 

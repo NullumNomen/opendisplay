@@ -5,6 +5,80 @@
 
 use opendisplay_proto::video::{NalType, START_CODE, nal_units, normalize_start_codes};
 
+/// What the encoder writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        })
+    }
+}
+
+/// The encoder is at fault, not the capture: the context of an error after
+/// which another codec may still work.
+#[derive(Debug, Clone, Copy)]
+pub struct EncoderTrouble(pub Codec);
+
+impl std::fmt::Display for EncoderTrouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the {} encoder", self.0)
+    }
+}
+
+/// What a NAL unit is, in either codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nal {
+    /// A parameter set, by its place in the codec's order.
+    Set(usize),
+    Idr,
+    /// Any other picture data.
+    Slice,
+    Delimiter,
+    Other,
+}
+
+impl Codec {
+    /// The parameter sets, each referring to the one before it.
+    fn sets(self) -> usize {
+        match self {
+            Self::H264 => 2, // SPS, PPS
+            Self::Hevc => 3, // VPS, SPS, PPS
+        }
+    }
+
+    fn nal(self, nal: &[u8]) -> Nal {
+        let Some(&first) = nal.first() else {
+            return Nal::Other;
+        };
+        match self {
+            Self::H264 => match NalType::of(nal) {
+                Some(NalType::Sps) => Nal::Set(0),
+                Some(NalType::Pps) => Nal::Set(1),
+                Some(NalType::IdrSlice) => Nal::Idr,
+                Some(NalType::AccessUnitDelimiter) => Nal::Delimiter,
+                Some(t) if t.is_vcl() => Nal::Slice,
+                _ => Nal::Other,
+            },
+            // H.265 table 7-1.
+            Self::Hevc => match (first >> 1) & 0x3f {
+                19 | 20 => Nal::Idr,
+                0..=31 => Nal::Slice,
+                t @ 32..=34 => Nal::Set(usize::from(t) - 32),
+                35 => Nal::Delimiter,
+                _ => Nal::Other,
+            },
+        }
+    }
+}
+
 /// One access unit from the encoder, ready for the wire (§5.1).
 pub struct Encoded {
     pub annexb: Vec<u8>,
@@ -12,7 +86,7 @@ pub struct Encoded {
 }
 
 /// What breaks §5.1 in the access unit `au`; empty when it conforms.
-pub fn problems(au: &[u8]) -> Vec<&'static str> {
+pub fn problems(codec: Codec, au: &[u8]) -> Vec<&'static str> {
     let mut out = Vec::new();
     if !au.starts_with(&START_CODE) {
         out.push("does not start with a 4-byte start code");
@@ -22,22 +96,20 @@ pub fn problems(au: &[u8]) -> Vec<&'static str> {
     if three_byte {
         out.push("has a 3-byte start code");
     }
-    let types: Vec<NalType> = nal_units(au).filter_map(NalType::of).collect();
-    if !types.iter().any(|t| t.is_vcl()) {
+    let nals: Vec<Nal> = nal_units(au).map(|n| codec.nal(n)).collect();
+    if !nals.iter().any(|n| matches!(n, Nal::Idr | Nal::Slice)) {
         out.push("carries no picture data");
     }
-    let has = |ts: &[NalType], t: NalType| ts.contains(&t);
-    match types.iter().position(|&t| t == NalType::IdrSlice) {
+    match nals.iter().position(|&n| n == Nal::Idr) {
         Some(idr) => {
-            let front = &types[..idr];
-            if !(has(front, NalType::Sps) && has(front, NalType::Pps)) {
-                out.push("is a keyframe without SPS and PPS in front");
+            if !(0..codec.sets()).all(|i| nals[..idr].contains(&Nal::Set(i))) {
+                out.push("is a keyframe without its parameter sets in front");
             }
         }
         None => {
-            if has(&types, NalType::Sps) || has(&types, NalType::Pps) {
+            if nals.iter().any(|n| matches!(n, Nal::Set(_))) {
                 out.push(
-                    "carries SPS or PPS on a non-keyframe (the Android receiver rebuilds its decoder)",
+                    "carries parameter sets on a non-keyframe (the Android receiver rebuilds its decoder)",
                 );
             }
         }
@@ -46,96 +118,101 @@ pub fn problems(au: &[u8]) -> Vec<&'static str> {
 }
 
 /// Turns what the encoder emits into §5.1 access units on the live path.
-/// Keyframes get the SPS and PPS in front, taken from the frame or from the
-/// last complete, matching pair; non-keyframes lose parameter sets that
-/// repeat that pair (Intel Quick Sync puts the PPS on every frame, and the
-/// Android receiver rebuilds its decoder on any parameter set). A frame it
-/// cannot make conform is dropped, and a keyframe is then needed.
+/// Keyframes get the parameter sets (SPS and PPS; HEVC also VPS) in front,
+/// taken from the frame or from the last complete, matching ones;
+/// non-keyframes lose parameter sets that repeat those (Intel Quick Sync
+/// puts the PPS on every frame, and the Android receiver rebuilds its
+/// decoder on any parameter set). A frame it cannot make conform is dropped,
+/// and a keyframe is then needed.
 #[derive(Default)]
 pub struct Assembler {
-    /// SPS and PPS of the last good keyframe (each with its start code).
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+    codec: Codec,
+    /// The sets of the last good keyframe, all or none.
+    known: Option<Vec<Vec<u8>>>,
 }
 
 impl Assembler {
+    pub fn new(codec: Codec) -> Self {
+        Self { codec, known: None }
+    }
+
     /// One encoder output as a wire access unit, or why it was dropped.
-    /// `sequence_header`: the encoder's own SPS/PPS, asked only when a
-    /// keyframe comes without them and none are known.
+    /// `sequence_header`: the encoder's own parameter sets, asked only when
+    /// a keyframe comes without them and none are known.
     pub fn push(
         &mut self,
         raw: &[u8],
         sequence_header: impl FnOnce() -> Vec<u8>,
     ) -> Result<Encoded, &'static str> {
+        let codec = self.codec;
         let annexb = normalize_start_codes(raw);
-        let nals: Vec<&[u8]> = nal_units(&annexb).collect();
-        // Every parameter set counts, not just the first: one pair is kept,
-        // so a second, different set would be lost.
-        let one = |t: NalType| {
-            let mut of = nals.iter().copied().filter(|n| NalType::of(n) == Some(t));
-            let first = of.next();
-            if of.all(|n| Some(n) == first) {
-                Ok(first)
-            } else {
-                Err("an access unit carries two different SPS or PPS")
+        let nals: Vec<(Nal, &[u8])> = nal_units(&annexb).map(|n| (codec.nal(n), n)).collect();
+        // Every parameter set counts, not just the first: one of each is
+        // kept, so a second, different one would be lost.
+        let mut own: Vec<Option<&[u8]>> = Vec::new();
+        for i in 0..codec.sets() {
+            let mut of = nals.iter().filter(|(k, _)| *k == Nal::Set(i));
+            let first = of.next().map(|(_, n)| *n);
+            if of.any(|(_, n)| Some(*n) != first) {
+                return Err("an access unit carries two different parameter sets of a kind");
             }
+            own.push(first);
+        }
+        // Whether set `i` came along and is not the known one.
+        let is_new = |known: &Option<Vec<Vec<u8>>>, i: usize| {
+            own[i].is_some_and(|n| known.as_ref().is_none_or(|k| k[i] != n))
         };
-        let idr = nals
-            .iter()
-            .any(|n| NalType::of(n) == Some(NalType::IdrSlice));
-        let (sps, pps) = (one(NalType::Sps)?, one(NalType::Pps)?);
-        if !idr {
-            let repeats = |n: &[u8], known: &Option<Vec<u8>>| known.as_deref() == Some(n);
-            if sps.is_some_and(|s| !repeats(s, &self.sps))
-                || pps.is_some_and(|p| !repeats(p, &self.pps))
-            {
+        let plain = |(k, _): &&(Nal, &[u8])| !matches!(k, Nal::Set(_));
+        if !nals.iter().any(|(k, _)| *k == Nal::Idr) {
+            if (0..own.len()).any(|i| is_new(&self.known, i)) {
                 return Err("a non-keyframe changes the parameter sets");
             }
-            let out = join(nals.iter().copied().filter(|n| !is_parameter_set(n)));
-            return checked(out, false);
+            let out = join(nals.iter().filter(plain).map(|(_, n)| *n));
+            return checked(codec, out, false);
         }
-        let (sps, pps) = match (sps, pps) {
-            (Some(s), Some(p)) => (s.to_vec(), p.to_vec()),
-            // The PPS alone may change; the SPS it refers to is known.
-            (None, Some(p)) if self.sps.is_some() => (self.sps.clone().unwrap(), p.to_vec()),
-            (Some(s), None) if self.sps.as_deref() == Some(s) && self.pps.is_some() => {
-                (s.to_vec(), self.pps.clone().unwrap())
-            }
-            (Some(_), None) => {
-                // A new SPS without its PPS: what is known no longer fits.
-                (self.sps, self.pps) = (None, None);
-                return Err("a keyframe has a new SPS but no PPS");
-            }
-            (None, None) if self.sps.is_some() && self.pps.is_some() => {
-                (self.sps.clone().unwrap(), self.pps.clone().unwrap())
-            }
-            _ => {
-                let header = sequence_header();
-                let units: Vec<&[u8]> = nal_units(&header).collect();
-                let find = |t| units.iter().find(|n| NalType::of(n) == Some(t));
-                match (find(NalType::Sps), find(NalType::Pps)) {
-                    (Some(s), Some(p)) if pps.is_none_or(|q| q == *p) => (s.to_vec(), p.to_vec()),
-                    _ => return Err("a keyframe without SPS and PPS"),
+        // A new set without one that refers to it: what is known no longer
+        // fits.
+        if (0..own.len())
+            .any(|i| is_new(&self.known, i) && own[i + 1..].iter().any(Option::is_none))
+        {
+            self.known = None;
+            return Err("a keyframe has a new parameter set without the ones that refer to it");
+        }
+        let sets: Vec<Vec<u8>> = if own.iter().all(Option::is_some) {
+            own.iter().flatten().map(|n| n.to_vec()).collect()
+        } else if let Some(known) = &self.known {
+            // The last sets alone may change; those they refer to are known.
+            let either = |(n, k): (&Option<&[u8]>, &Vec<u8>)| n.map_or(k.clone(), <[u8]>::to_vec);
+            own.iter().zip(known).map(either).collect()
+        } else {
+            let header = sequence_header();
+            let units: Vec<&[u8]> = nal_units(&header).collect();
+            let mut sets = Vec::new();
+            for (i, own) in own.iter().enumerate() {
+                match units.iter().find(|n| codec.nal(n) == Nal::Set(i)) {
+                    Some(n) if own.is_none_or(|o| o == *n) => sets.push(n.to_vec()),
+                    _ => return Err("a keyframe without its parameter sets"),
                 }
             }
+            sets
         };
-        // AUD first (H.264 7.4.1.2.3), then SPS, PPS and the rest.
-        let aud = nals
+        // The delimiter first (H.264 7.4.1.2.3, H.265 7.4.2.4.4), then the
+        // parameter sets and the rest.
+        let delimiter = nals.iter().filter(|(k, _)| *k == Nal::Delimiter);
+        let rest = nals
             .iter()
-            .copied()
-            .filter(|n| NalType::of(n) == Some(NalType::AccessUnitDelimiter));
-        let rest = nals.iter().copied().filter(|n| {
-            !is_parameter_set(n) && NalType::of(n) != Some(NalType::AccessUnitDelimiter)
-        });
-        let out = join(aud.chain([&sps[..], &pps[..]]).chain(rest));
-        let au = checked(out, true)?;
-        (self.sps, self.pps) = (Some(sps), Some(pps));
+            .filter(plain)
+            .filter(|(k, _)| *k != Nal::Delimiter);
+        let out = join(
+            delimiter
+                .map(|(_, n)| *n)
+                .chain(sets.iter().map(Vec::as_slice))
+                .chain(rest.map(|(_, n)| *n)),
+        );
+        let au = checked(codec, out, true)?;
+        self.known = Some(sets);
         Ok(au)
     }
-}
-
-fn is_parameter_set(nal: &[u8]) -> bool {
-    matches!(NalType::of(nal), Some(NalType::Sps | NalType::Pps))
 }
 
 fn join<'a>(nals: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
@@ -147,8 +224,8 @@ fn join<'a>(nals: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     out
 }
 
-fn checked(annexb: Vec<u8>, idr: bool) -> Result<Encoded, &'static str> {
-    match problems(&annexb).first() {
+fn checked(codec: Codec, annexb: Vec<u8>, idr: bool) -> Result<Encoded, &'static str> {
+    match problems(codec, &annexb).first() {
         Some(p) => Err(p),
         None => Ok(Encoded { annexb, idr }),
     }
@@ -176,7 +253,11 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::*;
-    use super::{Assembler, problems};
+    use super::{Assembler, Codec};
+
+    fn problems(au: &[u8]) -> Vec<&'static str> {
+        super::problems(Codec::H264, au)
+    }
 
     const PPS2: &[u8] = &[0x28, 0xee, 0x3c, 0x80];
     const SPS2: &[u8] = &[0x27, 0x64, 0x00, 0x1f, 0xac];
@@ -242,6 +323,64 @@ mod tests {
         );
     }
 
+    // HEVC: two-byte NAL headers, the type in bits 1-6 of the first.
+    const H_VPS: &[u8] = &[0x40, 0x01, 0x0c];
+    const H_SPS: &[u8] = &[0x42, 0x01, 0x01];
+    const H_SPS2: &[u8] = &[0x42, 0x01, 0x02];
+    const H_PPS: &[u8] = &[0x44, 0x01, 0xc1];
+    const H_PPS2: &[u8] = &[0x44, 0x01, 0xc2];
+    const H_AUD: &[u8] = &[0x46, 0x01, 0x50];
+    const H_SEI: &[u8] = &[0x4e, 0x01, 0x05];
+    const H_IDR_W_RADL: &[u8] = &[0x26, 0x01, 0xaf];
+    const H_IDR_N_LP: &[u8] = &[0x28, 0x01, 0xaf];
+    const H_TRAIL: &[u8] = &[0x02, 0x01, 0xd0];
+
+    #[test]
+    fn hevc_keyframes_carry_all_three_sets_and_other_frames_none() {
+        let mut a = Assembler::new(Codec::Hevc);
+        assert!(a.push(&au(&[H_IDR_W_RADL]), none).is_err());
+        let key = a
+            .push(
+                &au(&[H_AUD, H_VPS, H_SPS, H_PPS, H_SEI, H_IDR_W_RADL]),
+                none,
+            )
+            .unwrap();
+        assert!(key.idr);
+        assert_eq!(
+            key.annexb,
+            au(&[H_AUD, H_VPS, H_SPS, H_PPS, H_SEI, H_IDR_W_RADL])
+        );
+        let p = a.push(&au(&[H_AUD, H_PPS, H_TRAIL]), none).unwrap();
+        assert!(!p.idr);
+        assert_eq!(p.annexb, au(&[H_AUD, H_TRAIL]));
+        assert!(a.push(&au(&[H_PPS2, H_TRAIL]), none).is_err());
+        // Later keyframes may come bare, or with a new PPS alone.
+        assert_eq!(
+            a.push(&au(&[H_IDR_N_LP]), none).unwrap().annexb,
+            au(&[H_VPS, H_SPS, H_PPS, H_IDR_N_LP])
+        );
+        assert_eq!(
+            a.push(&au(&[H_PPS2, H_IDR_N_LP]), none).unwrap().annexb,
+            au(&[H_VPS, H_SPS, H_PPS2, H_IDR_N_LP])
+        );
+        // A new SPS needs its PPS.
+        assert!(a.push(&au(&[H_SPS2, H_IDR_N_LP]), none).is_err());
+        assert!(a.push(&au(&[H_IDR_N_LP]), none).is_err());
+    }
+
+    #[test]
+    fn hevc_takes_the_encoders_own_header_when_a_keyframe_has_none() {
+        let mut a = Assembler::new(Codec::Hevc);
+        let header = || au(&[H_VPS, H_SPS, H_PPS]);
+        assert_eq!(
+            a.push(&au(&[H_IDR_N_LP]), header).unwrap().annexb,
+            au(&[H_VPS, H_SPS, H_PPS, H_IDR_N_LP])
+        );
+        let mut a = Assembler::new(Codec::Hevc);
+        let short = || au(&[H_SPS, H_PPS]);
+        assert!(a.push(&au(&[H_IDR_N_LP]), short).is_err(), "no VPS");
+    }
+
     #[test]
     fn a_keyframe_with_its_parameter_sets_and_a_plain_p_frame_conform() {
         assert!(problems(&au(&[SPS, PPS, IDR])).is_empty());
@@ -260,7 +399,7 @@ mod tests {
     fn a_keyframe_without_parameter_sets_is_caught() {
         assert_eq!(
             problems(&au(&[IDR])),
-            ["is a keyframe without SPS and PPS in front"]
+            ["is a keyframe without its parameter sets in front"]
         );
         // Behind the slice is too late for a decoder.
         assert_eq!(problems(&au(&[IDR, SPS, PPS])).len(), 1);

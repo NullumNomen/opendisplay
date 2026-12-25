@@ -49,6 +49,8 @@ pub struct RunConfig {
     pub command_is_control: bool,
     /// Play this PC's sound on a receiver that can.
     pub sound: bool,
+    /// HEVC, and with it up to 120 fps, where both ends can.
+    pub hevc: bool,
 }
 
 impl Default for RunConfig {
@@ -72,6 +74,7 @@ impl Default for RunConfig {
             sizing: Default::default(),
             command_is_control: true,
             sound: true,
+            hevc: true,
         }
     }
 }
@@ -167,6 +170,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
             command_is_control: cfg.command_is_control,
             follow_link: crate::link::leaves_the_lan,
             sound: cfg.sound,
+            hevc: cfg.hevc,
         },
         stop,
     );

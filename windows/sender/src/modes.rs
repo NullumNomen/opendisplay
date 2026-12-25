@@ -8,8 +8,8 @@ use opendisplay_proto::control::{Hello, Panel, VideoCap};
 use crate::desktop::{self, DesktopOptions, ScalePolicy};
 
 /// The MTT driver silently creates no monitor at all with more than about
-/// 85 modes (measured: 84 worked, 88 did not). Every mode is one size at
-/// 60 Hz, with no global refresh rates (each would add a mode per size).
+/// 85 modes (measured: 84 worked, 88 did not). A mode is one size at one
+/// rate, with no global refresh rates (each would add a mode per size).
 pub const MAX_MODES: usize = 84;
 
 /// A receiver panel in landscape, as its `hello.panel` says: pixels, scale
@@ -113,6 +113,28 @@ pub fn modes() -> Vec<(u32, u32)> {
     out
 }
 
+/// Receivers with a 120 Hz panel (ProMotion iPads), which get a second mode
+/// at that rate, most common first. iPads turn, so both orientations.
+const FAST: &[(u32, u32)] = &[
+    (2732, 2048), // Pro 12.9"
+    (2388, 1668), // Pro 11"
+    (2752, 2064), // Pro 13" (M4)
+    (2420, 1668), // Pro 11" (M4)
+    (2224, 1668), // Pro 10.5"
+];
+pub const FAST_HZ: u32 = 120;
+
+/// The sizes offered at [`FAST_HZ`] too, next to `modes` at 60 Hz: as many
+/// as the driver's limit leaves room for.
+pub fn fast(modes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let room = MAX_MODES.saturating_sub(modes.len());
+    FAST.iter()
+        .flat_map(|&(w, h)| [(w, h), (h, w)])
+        .filter(|m| modes.contains(m))
+        .take(room)
+        .collect()
+}
+
 /// The driver's `vdd_settings.xml`: one monitor with [`modes`]. The driver
 /// renders on `<friendlyname>default</friendlyname>` unless install-driver
 /// names a GPU there.
@@ -155,14 +177,16 @@ pub fn parse_extra(text: &str) -> Vec<(u32, u32)> {
     text.lines().filter_map(mode).collect()
 }
 
-/// `vdd_settings.xml` with these modes.
+/// `vdd_settings.xml` with these modes, some of them at 120 Hz too.
 pub fn settings_xml_for(modes: &[(u32, u32)]) -> String {
     let resolutions: String = modes
         .iter()
-        .map(|(w, h)| {
+        .map(|m| (m, 60))
+        .chain(fast(modes).iter().map(|m| (m, FAST_HZ)))
+        .map(|((w, h), hz)| {
             format!(
                 "        <resolution>\n            <width>{w}</width>\n            \
-                 <height>{h}</height>\n            <refresh_rate>60</refresh_rate>\n        \
+                 <height>{h}</height>\n            <refresh_rate>{hz}</refresh_rate>\n        \
                  </resolution>\n"
             )
         })
@@ -198,8 +222,19 @@ pub fn settings_xml_for(modes: &[(u32, u32)]) -> String {
     .replace('\n', "\r\n")
 }
 
-/// The sizes in a `vdd_settings.xml`, ours or another tool's.
+/// The sizes in a `vdd_settings.xml`, ours or another tool's, each once.
 pub fn parse(xml: &str) -> Vec<(u32, u32)> {
+    let mut sizes = Vec::new();
+    for (w, h, _) in parse_modes(xml) {
+        if !sizes.contains(&(w, h)) {
+            sizes.push((w, h));
+        }
+    }
+    sizes
+}
+
+/// Every mode in a `vdd_settings.xml`: width, height and refresh rate.
+pub fn parse_modes(xml: &str) -> Vec<(u32, u32, u32)> {
     let value = |s: &str, tag: &str| {
         let start = s.find(&format!("<{tag}>"))? + tag.len() + 2;
         let end = start + s[start..].find('<')?;
@@ -207,7 +242,10 @@ pub fn parse(xml: &str) -> Vec<(u32, u32)> {
     };
     xml.split("<resolution>")
         .skip(1)
-        .filter_map(|r| Some((value(r, "width")?, value(r, "height")?)))
+        .filter_map(|r| {
+            let hz = value(r, "refresh_rate").unwrap_or(60);
+            Some((value(r, "width")?, value(r, "height")?, hz))
+        })
         .collect()
 }
 
@@ -227,6 +265,22 @@ mod tests {
         assert_eq!(parse(&settings_xml_for(&all)), all);
         let many: Vec<(u32, u32)> = (0..200).map(|n| (3000 + 2 * n, 2000)).collect();
         assert_eq!(with_extra(&many).len(), MAX_MODES);
+    }
+
+    #[test]
+    fn a_120_hz_ipad_has_its_mode_at_that_rate_too() {
+        let all = parse_modes(&settings_xml());
+        assert!(all.len() <= MAX_MODES, "{} modes", all.len());
+        for (w, h) in [(2732, 2048), (2048, 2732), (2388, 1668), (1668, 2388)] {
+            assert!(all.contains(&(w, h, 60)) && all.contains(&(w, h, FAST_HZ)));
+        }
+        // Every one of them is a size the planner picks, and all have room.
+        assert_eq!(fast(&modes()).len(), FAST.len() * 2);
+        // Sizes added on this PC come first.
+        let many: Vec<(u32, u32)> = (0..200).map(|n| (3000 + 2 * n, 2000)).collect();
+        let full = with_extra(&many);
+        assert!(fast(&full).is_empty());
+        assert_eq!(parse_modes(&settings_xml_for(&full)).len(), MAX_MODES);
     }
 
     #[test]

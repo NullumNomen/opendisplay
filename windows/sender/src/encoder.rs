@@ -1,8 +1,8 @@
-//! H.264 encoding with Media Foundation (§5): BGRA desktop texture ->
+//! H.264 and HEVC encoding with Media Foundation (§5): BGRA desktop texture ->
 //! D3D11 video processor (scale + BGRA->NV12, BT.709 limited range) ->
 //! hardware encoder MFT (async, D3D-aware), or Microsoft's software encoder
-//! when no hardware MFT works. Output is Annex B with 4-byte start codes and
-//! SPS/PPS on every IDR, one access unit per call, no B-frames, IDRs on demand.
+//! (H.264 only) when no hardware MFT works. Output is Annex B with 4-byte start codes and
+//! the parameter sets on every IDR, one access unit per call, no B-frames, IDRs on demand.
 
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
-use crate::annexb::{Assembler, Encoded};
+use crate::annexb::{Assembler, Codec, Encoded};
 use crate::capture::{Gpu, create_device, other_adapters};
 
 /// How many NV12 surfaces the converter rotates through, so the encoder can
@@ -280,6 +280,8 @@ impl Converter {
 
 #[derive(Clone, Copy)]
 pub struct EncoderConfig {
+    /// HEVC is encoded in hardware or not at all.
+    pub video: Codec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -321,6 +323,13 @@ fn set_codec(codec: &ICodecAPI, api: &GUID, v: VARIANT, what: &str) {
     }
 }
 
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    }
+}
+
 fn media_type(sub: &GUID, cfg: &EncoderConfig) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -337,17 +346,21 @@ fn media_type(sub: &GUID, cfg: &EncoderConfig) -> Result<IMFMediaType> {
         t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
         t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-        if *sub == MFVideoFormat_H264 {
+        if *sub == subtype(cfg.video) {
+            let profile = match cfg.video {
+                Codec::H264 => eAVEncH264VProfile_High.0,
+                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+            };
             t.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
-            t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
         }
         Ok(t)
     }
 }
 
-/// Hardware H.264 encoder MFTs that run on the adapter `luid`, best first,
+/// Hardware encoder MFTs for `codec` that run on the adapter `luid`, best first,
 /// as (name, activate). An encoder only accepts a D3D device on its own GPU.
-fn hardware_encoders(luid: LUID) -> Vec<(String, IMFActivate)> {
+fn hardware_encoders(codec: Codec, luid: LUID) -> Vec<(String, IMFActivate)> {
     let mut out = Vec::new();
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
@@ -356,7 +369,7 @@ fn hardware_encoders(luid: LUID) -> Vec<(String, IMFActivate)> {
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: subtype(codec),
         };
         let mut attrs = None;
         if MFCreateAttributes(&mut attrs, 1).is_err() {
@@ -402,9 +415,10 @@ fn hardware_encoders(luid: LUID) -> Vec<(String, IMFActivate)> {
     out
 }
 
-/// The names of the hardware H.264 encoders on the adapter `luid`, best first.
-pub fn hardware_encoder_names(luid: LUID) -> Vec<String> {
-    hardware_encoders(luid)
+/// The names of the hardware encoders for `codec` on the adapter `luid`,
+/// best first.
+pub fn hardware_encoder_names(codec: Codec, luid: LUID) -> Vec<String> {
+    hardware_encoders(codec, luid)
         .into_iter()
         .map(|(n, _)| n)
         .collect()
@@ -577,6 +591,14 @@ impl Encoder {
                 }
             }
         }
+        if cfg.video == Codec::Hevc {
+            bail!(
+                "no hardware HEVC encoder takes {}x{} @{}",
+                cfg.width,
+                cfg.height,
+                cfg.fps
+            );
+        }
         let fps = cfg.fps.min(SOFTWARE_MAX_FPS);
         if fps < cfg.fps {
             info!("software encoding: capped at {fps} fps");
@@ -585,9 +607,9 @@ impl Encoder {
     }
 
     fn try_hardware(gpu: &Gpu, cfg: &EncoderConfig) -> Option<Self> {
-        let encoders = hardware_encoders(gpu.luid);
+        let encoders = hardware_encoders(cfg.video, gpu.luid);
         if encoders.is_empty() {
-            info!("no hardware H.264 encoder on {}", gpu.adapter);
+            info!("no hardware {} encoder on {}", cfg.video, gpu.adapter);
         }
         for (name, activate) in encoders {
             match Self::new_hardware(gpu, cfg, &name, &activate) {
@@ -648,8 +670,8 @@ impl Encoder {
                 );
             }
             // Output type first, then input (encoder MFT rule).
-            mft.SetOutputType(0, &media_type(&MFVideoFormat_H264, cfg)?, 0)
-                .context("SetOutputType H.264")?;
+            mft.SetOutputType(0, &media_type(&subtype(cfg.video), cfg)?, 0)
+                .with_context(|| format!("SetOutputType {}", cfg.video))?;
             mft.SetInputType(0, &media_type(&MFVideoFormat_NV12, cfg)?, 0)
                 .context("SetInputType NV12")?;
             Ok(codec)
@@ -776,7 +798,7 @@ impl Encoder {
             cfg_h: cfg.height,
             fps: cfg.fps,
             frame_index: 0,
-            assembler: Assembler::default(),
+            assembler: Assembler::new(cfg.video),
             wants_keyframe: false,
         })
     }
@@ -1018,7 +1040,7 @@ impl Encoder {
     }
 }
 
-/// The encoder's own SPS/PPS (MF_MT_MPEG_SEQUENCE_HEADER), if it says.
+/// The encoder's own parameter sets (MF_MT_MPEG_SEQUENCE_HEADER), if it says.
 fn sequence_header(mft: &IMFTransform) -> Vec<u8> {
     unsafe {
         if let Ok(t) = mft.GetOutputCurrentType(0)

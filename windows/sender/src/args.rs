@@ -74,6 +74,10 @@ pub struct RunArgs {
     /// Do not play this PC's sound on the receiver.
     #[arg(long)]
     pub no_sound: bool,
+    /// Send H.264 at up to 60 fps. Without this a receiver and GPU that can
+    /// use HEVC, at up to 120 fps on the same network.
+    #[arg(long)]
+    pub no_hevc: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     pub duration: Option<f64>,
@@ -165,6 +169,11 @@ pub enum Command {
         out: String,
         #[arg(long)]
         software_encoder: bool,
+        /// Encode HEVC (write it to a file named .h265).
+        #[arg(long)]
+        hevc: bool,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
     },
 }
 
