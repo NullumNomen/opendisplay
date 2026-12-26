@@ -82,12 +82,6 @@ pub struct RunArgs {
     /// programs suffer from it.
     #[arg(long)]
     pub normal_gpu_priority: bool,
-    /// Make the device's screen this PC's main screen while it is connected
-    /// (with the virtual monitor): the taskbar and new windows are there.
-    /// The main screen goes back when the device leaves, and also if this
-    /// program is ended or the PC restarts.
-    #[arg(long)]
-    pub main_screen: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     pub duration: Option<f64>,
@@ -153,10 +147,6 @@ pub enum Command {
         #[arg(long, hide = true)]
         no_pause: bool,
     },
-    /// Wait for the process `pid` to end and put the main screen back if it
-    /// did not (`main_screen::guard`).
-    #[command(hide = true)]
-    RestoreMainScreen { pid: u32 },
     /// Exit code 0 when the virtual display driver is installed, else 1
     /// (for installers).
     #[command(hide = true)]
@@ -245,18 +235,6 @@ mod tests {
             );
             assert!(ok, "{cmd} ran as something else");
         }
-    }
-
-    #[test]
-    fn the_main_screen_is_only_moved_when_asked() {
-        assert!(!RunArgs::background().main_screen);
-        let cli = parse(&["run", "--main-screen"]);
-        assert!(matches!(cli.command, Some(Command::Run(r)) if r.main_screen));
-        let cli = parse(&["restore-main-screen", "42"]);
-        assert!(matches!(
-            cli.command,
-            Some(Command::RestoreMainScreen { pid: 42 })
-        ));
     }
 
     #[test]

@@ -1708,8 +1708,8 @@ fn connection(
                 info!("another Windows user is at the screen; disconnecting");
                 break Outcome::Inactive;
             }
-            // Other screens come, go and become the main one: the same
-            // monitor is then elsewhere on the desktop.
+            // Other screens come and go, and the user arranges them: the
+            // same monitor is then elsewhere on the desktop.
             if let Some(m) = &mut shows
                 && let Some((x, y)) = crate::display::position(&m.device_name)
                 && (x, y) != (m.rect.left, m.rect.top)

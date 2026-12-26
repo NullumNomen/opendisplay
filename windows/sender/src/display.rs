@@ -11,9 +11,8 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::desktop::OutputMode;
 use crate::layout;
-use crate::main_screen;
-use crate::monitor::{Borrowed, Main, Screens, best_mode, is_ours, pick, stand_in};
 pub use crate::monitor::{DisplayBackend, Monitor, Rect, Source, looks_virtual};
+use crate::monitor::{Screens, best_mode, is_ours, pick};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -140,38 +139,6 @@ fn display_paths(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Vec<PathInfo> {
     out
 }
 
-/// The desktop's display configuration: its paths and their modes.
-pub(crate) fn active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)>
-{
-    let mut last = String::new();
-    // It may grow between the two calls.
-    for _ in 0..3 {
-        let (mut np, mut nm) = (0u32, 0u32);
-        unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).ok()?;
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-            let r = QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut np,
-                paths.as_mut_ptr(),
-                &mut nm,
-                modes.as_mut_ptr(),
-                None,
-            );
-            match r.ok() {
-                Ok(()) => {
-                    paths.truncate(np as usize);
-                    modes.truncate(nm as usize);
-                    return Ok((paths, modes));
-                }
-                Err(e) => last = e.to_string(),
-            }
-        }
-    }
-    bail!("QueryDisplayConfig: {last}")
-}
-
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
@@ -274,7 +241,7 @@ static CHANGED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex:
 /// not the user's doing.
 const SETTLING: std::time::Duration = std::time::Duration::from_secs(6);
 
-pub(crate) fn changed() {
+fn changed() {
     *CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
 }
 
@@ -287,24 +254,14 @@ pub fn track_layout() {
         return;
     }
     let topology = layout::topology(all.iter().map(|m| m.device_path.as_str()));
-    // Places are as seen from the PC's own main screen, also while one of
-    // ours is it.
-    let Some(main) = all
-        .iter()
-        .find(|m| m.primary && !is_ours(&m.device_path))
-        .or_else(|| stand_in(&all, None::<&Borrowed>))
-        .map(|m| (m.rect.left, m.rect.top))
-    else {
-        return;
-    };
     let places: layout::Places = all
         .iter()
-        .filter(|m| is_ours(&m.device_path))
+        .filter(|m| !m.primary && is_ours(&m.device_path))
         .map(|m| {
             let (width, height) = m.size();
             let place = layout::Place {
-                x: m.rect.left - main.0,
-                y: m.rect.top - main.1,
+                x: m.rect.left,
+                y: m.rect.top,
                 width,
                 height,
             };
@@ -571,14 +528,6 @@ pub fn detach(device_name: &str) -> Result<()> {
 /// where windows get lost; and a session that finds its monitor there
 /// already does not take it off when it ends.
 pub fn detach_idle() {
-    // Of a run that was killed: the main screen first. One that the user
-    // made the main screen in Settings, or a PC's only one, stays.
-    if main_screen::borrowed() {
-        info!("the main screen was left on a virtual monitor; putting it back");
-        if let Err(e) = main_screen::restore() {
-            tracing::warn!("{e:#}");
-        }
-    }
     let idle: Vec<Monitor> = monitors()
         .into_iter()
         .filter(|m| !m.primary && is_ours(&m.device_path))
@@ -610,7 +559,6 @@ static LEAVING: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 /// where it puts them back when both return: a window comes back on
 /// another device than the one it was on.
 pub fn leave_together(stop: impl FnOnce()) {
-    CLAIMS.leave(&Win32);
     *LEAVING.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     stop();
     let staged = LEAVING.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -621,13 +569,6 @@ pub fn leave_together(stop: impl FnOnce()) {
             Err(e) => tracing::warn!("{e:#}"),
         }
     }
-    CLAIMS.left(&Win32);
-}
-
-/// Put the main screen back if it is on a device's screen and no session
-/// is there for it any more. Call it every few seconds while the app runs.
-pub fn tidy_main() {
-    CLAIMS.tidy(&Win32);
 }
 
 fn target_path_of(p: &DISPLAYCONFIG_PATH_INFO) -> (String, String) {
@@ -647,7 +588,7 @@ fn target_path_of(p: &DISPLAYCONFIG_PATH_INFO) -> (String, String) {
     }
 }
 
-pub(crate) fn source_name_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+fn source_name_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     unsafe {
         let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
         src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
@@ -833,27 +774,16 @@ impl Screens for Win32 {
         let owned = connected.iter().all(|p| self.owner(p).is_some());
         crate::monitor::virtual_gate(crate::driver::EXTEND, connected.len(), owned)
     }
-    fn make_main(&self, device_path: &str) -> Result<()> {
-        main_screen::make(device_path)
-    }
-    fn restore_main(&self) -> Result<Main> {
-        main_screen::restore()
-    }
-    fn main_is_borrowed(&self) -> bool {
-        main_screen::borrowed()
-    }
 }
 
 pub type VirtualMonitor = crate::monitor::VirtualMonitor<Win32>;
 
-static CLAIMS: std::sync::LazyLock<std::sync::Arc<crate::monitor::Claims>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// A virtual monitor for one of this process's sessions: no two take the
-/// same one. `prefer`: see `monitor::VirtualMonitor::sharing`. `main`: it is
-/// the PC's main screen while the session lasts.
-pub fn virtual_monitor(prefer: Option<usize>, main: bool) -> VirtualMonitor {
-    VirtualMonitor::sharing(Win32, CLAIMS.clone(), prefer).as_main(main)
+/// same one. `prefer`: see `monitor::VirtualMonitor::sharing`.
+pub fn virtual_monitor(prefer: Option<usize>) -> VirtualMonitor {
+    static CLAIMS: std::sync::LazyLock<std::sync::Arc<crate::monitor::Claims>> =
+        std::sync::LazyLock::new(Default::default);
+    VirtualMonitor::sharing(Win32, CLAIMS.clone(), prefer)
 }
 
 /// `--display auto`: the virtual monitor whenever it may be used, decided
@@ -864,10 +794,10 @@ pub struct AutoDisplay {
     mirror: ExistingMonitor,
 }
 
-impl AutoDisplay {
-    pub fn new(main: bool) -> Self {
+impl Default for AutoDisplay {
+    fn default() -> Self {
         Self {
-            virt: virtual_monitor(None, main),
+            virt: virtual_monitor(None),
             mirror: ExistingMonitor::new(Source::Primary, false),
         }
     }

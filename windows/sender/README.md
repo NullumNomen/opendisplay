@@ -112,7 +112,6 @@ Right-click the icon for the menu:
 | **Devices...** | Opens the window. |
 | **Mirror a screen** > Main screen / *(your other screens)* | The iPad shows a copy of that screen, as it is (it is not resized). Pick a specific screen if you have several. A screen turned in Windows (Landscape flipped, Portrait) is shown upright. |
 | **Screens at their real size (softer picture)** | Windows arranges screens by their pixels, so an iPad at 200% takes the room of a screen twice its size, and the pointer crosses over at places that do not match your desk. With this on, a device's screen has the pixels it looks like (810x1080 for an iPad of 1620x2160) and the device enlarges the picture: the screens fit together as they stand, at the price of sharpness. |
-| **Use the device as the main screen** | With Extend: while the device is connected its screen is the main one, with the taskbar and new windows, for a PC without a screen of its own. Afterwards the main screen is the one it was. Of several devices, the first to connect. |
 | **Receiver** | The devices seen on Wi-Fi, checked while they are connected (the same as Connect in the window). |
 | **Connection** > Automatic | Uses the USB cable when plugged in (fastest), otherwise Wi-Fi. |
 | **Connection** > USB cable only / Wi-Fi only | Only use that connection. |
@@ -162,7 +161,6 @@ Right-click the icon for the menu:
 | Icon is amber and the iPad mirrors | Run `od-sender install-driver` again. It also repairs the virtual screen if it got stuck. |
 | The iPad disconnects every second or two | Another computer or a second copy of OpenDisplay is connected to the same iPad. Only one can use it at a time. |
 | Nothing is shown, and the log says *DuplicateOutput1 ... 0x80070005* | Windows had turned the displays off. On a PC that is always on, set *Settings > System > Power > Turn off my screen* to *Never*. |
-| The main screen stayed on a device that is gone | It goes back 10 seconds after the device leaves, once Windows is unlocked; also if OpenDisplay is ended or crashes, and after a restart of the PC. By hand: `od-sender virtual-display off`. |
 | USB not found | Install the **Apple Devices** app (Microsoft Store), unlock the iPad, and tap *Trust* if it asks. |
 | Anything else | Turn on **Write log file** in the menu, reproduce the problem, then **Open log file** and include it, with the output of `od-sender doctor`, in a [Windows beta report](https://github.com/peetzweg/opendisplay/issues/new?template=windows-beta.yml). |
 
@@ -286,15 +284,10 @@ After that, plain `od-sender run` (`--display virtual`) does the rest on every c
 
 The monitor stays where you arranged it in Settings > Display.
 
-With `--main-screen` it is also the PC's main screen while the session lasts.
-Nobody may be able to reach a PC whose main screen stayed on a device that
-left, so (`src/main_screen.rs`): the change is one Windows does not save, and
-a restart undoes it; the previous main screen is written to
-`%APPDATA%\OpenDisplay\main-screen.json` first; and a second, idle
-`od-sender`/`OpenDisplay` process puts it back if the sender is killed. Windows
-allows no such change while it is locked; it is then made after the unlock.
-A virtual monitor that you made the main or the only screen in Settings is
-yours: OpenDisplay streams it and leaves it there.
+It is an extra screen: OpenDisplay does not change which screen is the main
+one. A virtual monitor that you made the main or the only screen in Settings
+is yours: OpenDisplay streams it and leaves it there, and
+`od-sender virtual-display off` refuses to take it off.
 
 `--display DISPLAYn` streams a specific monitor as it is. Add `--resize true`
 to switch it to the receiver's size for the session.
@@ -319,7 +312,6 @@ tray menu, or `--display DISPLAYn` (`od-sender monitors` lists the names).
 | `--command-is-windows-key` | the left Command key of the receiver's keyboard is the Windows key, not Ctrl |
 | `--no-sound` | do not play this PC's sound on the receiver |
 | `--no-hevc` | H.264 at up to 60 fps |
-| `--main-screen` | the device's screen is the main screen while it is connected (Extend) |
 | `--normal-gpu-priority` | do not put this program's GPU work ahead of other programs': to compare, or if they suffer from it (also for `probe`) |
 | `--for <seconds>` | stop after a while (scripted tests) |
 
@@ -387,7 +379,7 @@ The results are `OpenDisplay.exe` and `od-sender.exe` in
 - The UDP cursor side channel (§6.3) has not been acknowledged by the iPad in
   testing, so cursor positions fall back to TCP, as the spec requires. Over
   Wi-Fi the pointer can then lag behind large frames.
-- Capture, HEVC and H.264 encoding and the receiver's keyboard ran on one real PC (Intel N97) so far, against a test receiver. An iPad Pro's full size reaches about 108 fps there, not 120. Extend to an iPad Pro over Tailscale ran there too. Sound, 120 Hz on the device, `--main-screen` and what the GPU priority gains are untested on a real PC.
+- Capture, HEVC and H.264 encoding and the receiver's keyboard ran on one real PC (Intel N97) so far, against a test receiver. An iPad Pro's full size reaches about 108 fps there, not 120. Extend to an iPad Pro over Tailscale ran there too. Sound, 120 Hz on the device and what the GPU priority gains are untested on a real PC.
 - The bundled virtual display driver (MTT VDD 25.7.23) silently creates no monitor beyond ~85 modes, so
   `src/modes.rs` keeps the list at most 84 (one per desktop size at 60 Hz, and 120 Hz ones for iPads Pro), and a
   unit test checks it.

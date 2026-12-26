@@ -122,7 +122,6 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         command_is_windows_key,
         no_sound,
         no_hevc,
-        main_screen,
         normal_gpu_priority,
         duration,
     } = args;
@@ -171,7 +170,6 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         command_is_control: !command_is_windows_key,
         sound: !no_sound,
         hevc: !no_hevc,
-        main_screen,
     };
     // Without the log, a run that waits (another app's monitors, no
     // driver) would wait without a word.
@@ -287,11 +285,12 @@ fn real_main(cli: Cli) -> Result<()> {
                 );
             } else {
                 // Only OpenDisplay's own monitor, never Parsec's and the like.
-                match monitor::own_monitor(display::monitors()) {
+                let all = display::monitors();
+                match monitor::own_monitor(all.clone()) {
                     Some(m) => {
                         display::Win32.gate()?;
-                        if display::Win32.restore_main()? == monitor::Main::OnlyOurs {
-                            bail!("{} is the only screen; it stays", m.device_name);
+                        if let Some(why) = monitor::stays(&all, &m) {
+                            bail!(why);
                         }
                         display::detach(&m.device_name)?;
                         println!("off: {} detached", m.device_name);
@@ -316,7 +315,6 @@ fn real_main(cli: Cli) -> Result<()> {
             driver::set_no_pause(no_pause);
             driver::uninstall()?
         }
-        Command::RestoreMainScreen { pid } => od_windows_sender::main_screen::guard(pid),
         Command::DriverInstalled => std::process::exit(if driver::installed() { 0 } else { 1 }),
         Command::Screenshot { display, out } => screenshot(&display, &out)?,
         Command::Probe {

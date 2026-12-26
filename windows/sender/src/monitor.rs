@@ -3,8 +3,6 @@
 //! unit-tests anywhere.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -158,11 +156,6 @@ pub struct Claims {
     devices: Mutex<Vec<String>>,
     /// The mode each claimed monitor was last given, by device.
     wanted: Mutex<Vec<Wanted>>,
-    /// The device whose monitor is this PC's main screen while its session
-    /// lasts (see `VirtualMonitor::as_main`).
-    main: Mutex<Option<String>>,
-    /// Several sessions are ending: no monitor is made the main screen.
-    leaving: AtomicBool,
     changing: Mutex<()>,
 }
 
@@ -183,115 +176,6 @@ impl Claims {
     fn wanted(&self) -> std::sync::MutexGuard<'_, Vec<Wanted>> {
         self.wanted.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn main(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.main.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn changing(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.changing.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Make the monitor whose session has that right the main screen,
-    /// unless it is. Under `changing`, as the last of a change.
-    fn step_up(&self, screens: &impl Screens) {
-        let Some(device) = self.main().clone() else {
-            return;
-        };
-        if self.leaving.load(Ordering::Relaxed) {
-            return;
-        }
-        let path = screens
-            .connected()
-            .into_iter()
-            .find(|p| screens.owner(p).as_deref() == Some(device.as_str()));
-        if let Some(path) = path
-            && let Err(e) = screens.make_main(&path)
-        {
-            warn!("the device's screen stays an extra screen: {e:#}");
-        }
-    }
-
-    /// Several sessions are about to end and their monitors to leave in one
-    /// change: the main screen goes back first, on its own.
-    pub fn leave(&self, screens: &impl Screens) {
-        let _changing = self.changing();
-        self.leaving.store(true, Ordering::Relaxed);
-        if screens.main_is_borrowed()
-            && let Err(e) = screens.restore_main()
-        {
-            warn!("putting the main screen back: {e:#}");
-        }
-    }
-
-    /// They have left. A session that goes on may have the main screen.
-    pub fn left(&self, screens: &impl Screens) {
-        let _changing = self.changing();
-        self.leaving.store(false, Ordering::Relaxed);
-        self.step_up(screens);
-    }
-
-    /// Put the main screen back if no session has that right any more and
-    /// it is still away. Call it every few seconds.
-    pub fn tidy(&self, screens: &impl Screens) {
-        if self.main().is_some() || !screens.main_is_borrowed() {
-            return;
-        }
-        let _changing = self.changing();
-        if self.main().is_none()
-            && let Err(e) = screens.restore_main()
-        {
-            tracing::debug!("putting the main screen back: {e:#}");
-        }
-    }
-}
-
-/// Which screen was the main one before one of ours was made it: written
-/// down first, so that whoever comes after (the guard process, the next
-/// start) can put it back.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Borrowed {
-    /// The process that did it.
-    pub pid: u32,
-    /// Our monitor, by device path.
-    pub screen: String,
-    /// The main screen before: its device path (a PC without a monitor may
-    /// have a screen without one) and its GDI name.
-    pub was_path: String,
-    pub was_name: String,
-}
-
-/// Which screen becomes the main one when ours stops being it: the one that
-/// was, else any that is not a virtual screen of this driver, a real one
-/// and a large one first. `None`: there is no other screen.
-pub fn stand_in<'a>(all: &'a [Monitor], was: Option<&Borrowed>) -> Option<&'a Monitor> {
-    let other = |m: &&Monitor| was.is_none_or(|w| !m.device_path.eq_ignore_ascii_case(&w.screen));
-    let same = |a: &str, b: &str| !a.is_empty() && a.eq_ignore_ascii_case(b);
-    was.and_then(|w| {
-        all.iter()
-            .filter(other)
-            .find(|m| same(&m.device_path, &w.was_path))
-    })
-    .or_else(|| {
-        let foreign = || all.iter().filter(|m| !is_ours(&m.device_path));
-        was.and_then(|w| foreign().find(|m| same(&m.device_name, &w.was_name)))
-            .or_else(|| {
-                foreign().max_by_key(|m| {
-                    let (w, h) = m.size();
-                    (!looks_virtual(m), u64::from(w) * u64::from(h))
-                })
-            })
-    })
-}
-
-/// Where the main screen is after `Screens::restore_main`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Main {
-    /// Not on a virtual screen of ours.
-    Elsewhere,
-    /// Still on ours: there is no other screen.
-    OnlyOurs,
 }
 
 /// The driver's devices OpenDisplay installed: those `present` that the
@@ -368,9 +252,34 @@ pub fn is_ours(device_path: &str) -> bool {
     device_path.to_ascii_lowercase().contains("mtt1337")
 }
 
-/// Our virtual monitor among the desktop's monitors.
+/// Our virtual monitor among the desktop's monitors. One the user made the
+/// main screen in Settings only if there is no other.
 pub fn own_monitor(all: Vec<Monitor>) -> Option<Monitor> {
-    all.into_iter().find(|m| is_ours(&m.device_path))
+    all.into_iter()
+        .filter(|m| is_ours(&m.device_path))
+        .min_by_key(|m| m.primary)
+}
+
+/// Whether the desktop has no screen but `m`.
+fn is_only_screen(all: &[Monitor], m: &Monitor) -> bool {
+    !all.iter().any(|o| o.device_name != m.device_name)
+}
+
+/// Why `virtual-display off` leaves `m`, one of ours, on the desktop: the
+/// user made it their only or their main screen, and this app does not
+/// change which screen is the main one.
+pub fn stays(all: &[Monitor], m: &Monitor) -> Option<String> {
+    if is_only_screen(all, m) {
+        Some(format!("{} is the only screen; it stays", m.device_name))
+    } else if m.primary {
+        Some(format!(
+            "{} is the main screen; it stays. Make another one the main screen in Settings > \
+             System > Display first",
+            m.device_name
+        ))
+    } else {
+        None
+    }
 }
 
 /// Heuristic: monitors created by virtual display drivers (IddCx samples,
@@ -416,15 +325,6 @@ pub trait Screens: Send {
     fn owner(&self, device_path: &str) -> Option<String>;
     /// `virtual_gate` on this PC.
     fn gate(&self) -> Result<()>;
-    /// Make our monitor at `device_path` the main screen, for now: a change
-    /// Windows does not keep, so a restart of the PC undoes it.
-    fn make_main(&self, device_path: &str) -> Result<()>;
-    /// If a monitor of ours is the main screen, make the one that was the
-    /// main screen again (`stand_in`), and have Windows keep that.
-    fn restore_main(&self) -> Result<Main>;
-    /// Whether `make_main` was not followed by `restore_main` yet, in this
-    /// run or an earlier one.
-    fn main_is_borrowed(&self) -> bool;
     /// Give Windows time to apply a change.
     fn settle(&self, d: Duration) {
         std::thread::sleep(d);
@@ -469,18 +369,11 @@ enum Seen {
 /// monitor of another device of ours: `claims` is shared between them, and
 /// `prefer` keeps a receiver on the same monitor from run to run, so
 /// Windows finds the place the user gave it.
-///
-/// With `as_main` the monitor is also this PC's main screen meanwhile. That
-/// is borrowed: Windows is never let to keep it, so nothing Windows keeps
-/// (an attach, a mode, a detach) is changed while it lasts. The main screen
-/// goes back first, and after the change it is borrowed again.
 pub struct VirtualMonitor<S: Screens> {
     screens: S,
     target: Option<Target>,
     claims: Arc<Claims>,
     prefer: Option<usize>,
-    /// Make it the main screen (the first session that asks gets it).
-    main: bool,
     /// The last release failed, and that was logged.
     complained: bool,
 }
@@ -499,27 +392,8 @@ impl<S: Screens> VirtualMonitor<S> {
             target: None,
             claims,
             prefer,
-            main: false,
             complained: false,
         }
-    }
-
-    /// Whether the monitor is the main screen while the session lasts.
-    pub fn as_main(mut self, main: bool) -> Self {
-        self.main = main;
-        self
-    }
-
-    /// Before a change Windows keeps: no monitor of ours is the main screen
-    /// on this app's account. One the user made that in Settings stays it.
-    fn step_down(&self) -> Result<()> {
-        if !self.screens.main_is_borrowed() {
-            return Ok(());
-        }
-        self.screens
-            .restore_main()
-            .map(|_| ())
-            .context("putting the main screen back")
     }
 
     /// A release that did not work out is tried again every few seconds:
@@ -529,6 +403,23 @@ impl<S: Screens> VirtualMonitor<S> {
             tracing::debug!("{why}");
         } else {
             warn!("{why}; trying again until it works");
+        }
+    }
+
+    /// Take the monitor this run attached off the desktop.
+    fn take_down(&self, t: &Target) -> Result<()> {
+        match self.find(t) {
+            Seen::Here(m) => {
+                let all = self.screens.monitors();
+                if !all.is_empty() && is_only_screen(&all, &m) {
+                    bail!(
+                        "the virtual monitor is the only screen; it stays until there is another"
+                    );
+                }
+                self.screens.detach(&m.device_name)
+            }
+            Seen::Off | Seen::Gone => Ok(()),
+            Seen::Unread => bail!("Windows did not say where the virtual monitor is"),
         }
     }
 
@@ -567,7 +458,6 @@ impl<S: Screens> VirtualMonitor<S> {
     fn unclaim(&self, device: &str) {
         self.claims.devices().retain(|d| d != device);
         self.claims.wanted().retain(|w| w.device != device);
-        self.claims.main().take_if(|d| d == device);
     }
 
     /// Give this session's monitor its mode, and the other sessions'
@@ -701,18 +591,15 @@ impl<S: Screens> VirtualMonitor<S> {
 
 impl<S: Screens> Drop for VirtualMonitor<S> {
     fn drop(&mut self) {
-        // Not released (a panic): the main screen does not stay away.
-        let device = self.target.as_ref().map(|t| t.device.clone());
-        if device.is_some() && *self.claims.main() == device {
-            self.release();
-        }
         self.forget();
     }
 }
 
-impl<S: Screens> VirtualMonitor<S> {
-    /// Attach and size the monitor, under `changing`.
-    fn prepare(&mut self, mode: &OutputMode) -> Result<()> {
+impl<S: Screens> DisplayBackend for VirtualMonitor<S> {
+    fn ensure(&mut self, mode: &OutputMode) -> Result<Monitor> {
+        self.available()?;
+        let claims = self.claims.clone();
+        let _changing = claims.changing.lock().unwrap_or_else(|e| e.into_inner());
         let seen = self.target.as_ref().map(|t| self.find(t));
         if let Some(Seen::Gone) = seen {
             self.forget();
@@ -721,9 +608,6 @@ impl<S: Screens> VirtualMonitor<S> {
         // A monitor that joins the desktop also costs the others their
         // mode: state every mode once it is there.
         let joined = !matches!(seen, Some(Seen::Here(_)));
-        if joined {
-            self.step_down()?;
-        }
         match seen {
             // Taken off the desktop (Win+P): this run attaches it again.
             Some(Seen::Off) => {
@@ -757,7 +641,6 @@ impl<S: Screens> VirtualMonitor<S> {
                     .refresh_hz(&now.device_name)
                     .is_some_and(|hz| hz != mode.hz);
             if joined || now.size() != (w, h) || other_rate {
-                self.step_down()?;
                 self.set_mode(&t, &now.device_name, (w, h, mode.hz))?;
             }
             let mut wanted = self.claims.wanted();
@@ -773,70 +656,24 @@ impl<S: Screens> VirtualMonitor<S> {
         if let Err(e) = self.screens.set_scaling(&name, percent) {
             warn!("{e:#}");
         }
-        Ok(())
-    }
-
-    /// Give the main screen back and take the monitor off the desktop,
-    /// under `changing`. An error keeps the target, so the next release (or
-    /// session) still does it.
-    fn take_down(&mut self, t: &Target) -> Result<()> {
-        let holds = self.claims.main().as_ref() == Some(&t.device);
-        if t.attached || (holds && self.screens.main_is_borrowed()) {
-            // One that leaves the desktop cannot stay the main screen, also
-            // when the user made it that in Settings meanwhile.
-            let main = self
-                .screens
-                .restore_main()
-                .context("putting the main screen back")?;
-            if t.attached && main == Main::OnlyOurs && self.screens.monitors().len() < 2 {
-                bail!("the virtual monitor is the only screen; it stays until there is another");
-            }
-        }
-        if t.attached {
-            match self.find(t) {
-                Seen::Here(m) => self.screens.detach(&m.device_name)?,
-                Seen::Off | Seen::Gone => {}
-                Seen::Unread => bail!("Windows did not say where the virtual monitor is"),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<S: Screens> DisplayBackend for VirtualMonitor<S> {
-    fn ensure(&mut self, mode: &OutputMode) -> Result<Monitor> {
-        self.available()?;
-        let claims = self.claims.clone();
-        let _changing = claims.changing();
-        let prepared = self.prepare(mode);
-        if prepared.is_ok()
-            && self.main
-            && let Some(t) = &self.target
-        {
-            claims.main().get_or_insert_with(|| t.device.clone());
-        }
-        // Also after an error: another session's may have stepped down.
-        claims.step_up(&self.screens);
-        prepared?;
         self.screens.settle(Duration::from_millis(300));
         self.current()
     }
     fn release(&mut self) {
-        let Some(t) = self.target.clone() else {
+        let Some(t) = self.target.clone().filter(|t| t.attached) else {
+            self.forget();
             return;
         };
         let claims = self.claims.clone();
-        let _changing = claims.changing();
+        let _changing = claims.changing.lock().unwrap_or_else(|e| e.into_inner());
+        // An error keeps the target, so the next release (or session) still
+        // takes it off.
         match self.take_down(&t) {
             Ok(()) => {
                 self.forget();
                 self.complained = false;
             }
             Err(e) => self.complain(&format!("{e:#}")),
-        }
-        // Another session's, if it stepped down for this.
-        if self.target.is_none() {
-            claims.step_up(&self.screens);
         }
     }
     fn unfinished(&self) -> bool {
@@ -1045,14 +882,8 @@ mod tests {
         failed_owners: u32,
         /// Another app's monitor that shows up while ours is attached.
         appears_on_attach: Option<(String, String)>,
-        /// The main screen, by path (empty: DISPLAY1), now and as Windows
-        /// keeps it: what it is after a restart of the PC.
+        /// The main screen, by path (empty: DISPLAY1).
         main: String,
-        kept_main: String,
-        /// Written down by `make_main`, for `restore_main`.
-        note: bool,
-        /// How often the main screen moved.
-        moves: u32,
         /// Windows refuses display changes (it is locked).
         locked: bool,
         /// DISPLAY1 is gone.
@@ -1060,15 +891,6 @@ mod tests {
     }
 
     impl Pc {
-        /// A change Windows keeps: with it, it keeps the main screen.
-        fn keep(&mut self, what: &str) {
-            if self.note && !self.main.is_empty() {
-                self.broken
-                    .push(format!("{what} while it is the main screen"));
-            }
-            self.kept_main = self.main.clone();
-        }
-
         fn owns(&self, path: &str) -> bool {
             self.mons
                 .iter()
@@ -1141,7 +963,6 @@ mod tests {
             if !pc.owns(path) {
                 pc.broken.push(format!("attached {path}"));
             }
-            pc.keep("attached");
             let free = (2..9)
                 .map(|n| format!("DISPLAY{n}"))
                 .find(|n| !pc.mons.iter().any(|m| m.3 && m.2 == *n));
@@ -1161,7 +982,6 @@ mod tests {
                 pc.broken.push(format!("resized {path}"));
             }
             pc.resized.push(path);
-            pc.keep("resized");
             Ok(())
         }
         fn set_scaling(&self, name: &str, p: u32) -> Result<u32> {
@@ -1177,7 +997,6 @@ mod tests {
             if pc.locked {
                 bail!("access denied");
             }
-            pc.keep("detached");
             let m = pc
                 .mons
                 .iter_mut()
@@ -1185,9 +1004,6 @@ mod tests {
                 .context("no such monitor")?;
             m.3 = false;
             let path = m.1.clone();
-            if pc.main == path {
-                pc.broken.push("detached the main screen".into());
-            }
             if !pc.owns(&path) || !pc.attached_by_us.contains(&path) {
                 pc.broken.push(format!("detached {path}"));
             }
@@ -1208,46 +1024,6 @@ mod tests {
             virtual_gate(true, pc.mons.len(), owned)
         }
         fn settle(&self, _: Duration) {}
-        fn make_main(&self, path: &str) -> Result<()> {
-            let mut pc = self.0.lock().unwrap();
-            if pc.locked {
-                bail!("access denied");
-            }
-            if !pc.mons.iter().any(|m| m.3 && m.1 == path) {
-                bail!("not on the desktop");
-            }
-            if !pc.owns(path) {
-                pc.broken.push(format!("made {path} the main screen"));
-            }
-            if pc.main != path {
-                pc.main = path.to_string();
-                pc.note = true;
-                pc.moves += 1;
-            }
-            Ok(())
-        }
-        fn restore_main(&self) -> Result<Main> {
-            let mut pc = self.0.lock().unwrap();
-            if take(&mut pc.failed_lists) {
-                bail!("Windows listed no monitors");
-            }
-            if !pc.main.is_empty() {
-                if pc.headless {
-                    return Ok(Main::OnlyOurs);
-                }
-                if pc.locked {
-                    bail!("access denied");
-                }
-                pc.main.clear();
-                pc.kept_main.clear();
-                pc.moves += 1;
-            }
-            pc.note = false;
-            Ok(Main::Elsewhere)
-        }
-        fn main_is_borrowed(&self) -> bool {
-            self.0.lock().unwrap().note
-        }
     }
 
     /// The invariant: only our device's monitors are changed or streamed,
@@ -1627,277 +1403,92 @@ mod tests {
         }
     }
 
-    const BIG: OutputMode = OutputMode {
-        width: 160,
-        height: 90,
-        ..MODE
-    };
-
-    fn main_screen(pc: &FakePc) -> String {
-        pc.0.lock().unwrap().main.clone()
-    }
-
     #[test]
-    fn the_devices_screen_is_the_main_one_while_it_is_connected() {
-        let pc = fresh();
-        let mut v = VirtualMonitor::new(pc.clone()).as_main(true);
-        let m = v.ensure(&MODE).unwrap();
-        assert!(m.primary, "and the session is told");
-        // Windows would come up with the old one after a power cut.
-        assert_eq!(pc.0.lock().unwrap().kept_main, "");
-        // Nothing changed: the screen does not flicker.
-        v.ensure(&MODE).unwrap();
-        assert_eq!(pc.0.lock().unwrap().moves, 1);
-        // Another size: back, resized, and the main screen again.
-        v.ensure(&BIG).unwrap();
-        assert_eq!(main_screen(&pc), mtt("A", 1));
-        v.release();
-        assert_eq!(main_screen(&pc), "");
-        assert!(!v.unfinished() && !pc.0.lock().unwrap().note);
-        assert!(!our_monitor_on_the_desktop(&pc));
-        assert!(broken(&pc).is_empty(), "{:?}", broken(&pc));
-        // Not asked for: never.
+    fn a_locked_windows_only_delays_taking_the_monitor_off() {
+        let pc = FakePc::with(|pc| {
+            pc.owned = vec!["A".into()];
+            pc.mons = vec![("A".into(), mtt("A", 1), String::new(), false)];
+        });
         let mut v = VirtualMonitor::new(pc.clone());
-        assert!(!v.ensure(&MODE).unwrap().primary);
-    }
-
-    #[test]
-    fn a_locked_windows_only_delays_giving_the_main_screen_back() {
-        let pc = fresh();
-        let mut v = VirtualMonitor::new(pc.clone()).as_main(true);
-        v.ensure(&MODE).unwrap();
+        assert!(!v.ensure(&MODE).unwrap().primary, "an extra screen");
         pc.0.lock().unwrap().locked = true;
         v.release();
         assert!(v.unfinished(), "to be tried again");
         pc.0.lock().unwrap().locked = false;
         v.release();
         assert!(!v.unfinished());
-        assert_eq!(main_screen(&pc), "");
-        assert!(!our_monitor_on_the_desktop(&pc));
-        assert!(broken(&pc).is_empty(), "{:?}", broken(&pc));
-    }
-
-    #[test]
-    fn a_session_that_dies_does_not_keep_the_main_screen() {
-        // Unwound by a panic.
-        let pc = fresh();
-        let claims = Arc::<Claims>::default();
-        let sharing = || VirtualMonitor::sharing(pc.clone(), claims.clone(), None).as_main(true);
-        let mut v = sharing();
-        v.ensure(&MODE).unwrap();
-        drop(v);
-        assert_eq!(main_screen(&pc), "");
-        // And that while Windows was locked: tidied up later.
-        let mut v = sharing();
-        v.ensure(&MODE).unwrap();
-        pc.0.lock().unwrap().locked = true;
-        drop(v);
-        claims.tidy(&pc);
-        assert_eq!(main_screen(&pc), mtt("A", 1));
-        pc.0.lock().unwrap().locked = false;
-        claims.tidy(&pc);
-        assert_eq!(main_screen(&pc), "");
-        // The process was killed, and the next one finds it so.
-        let mut v = sharing();
-        v.ensure(&MODE).unwrap();
-        std::mem::forget(v);
-        assert_eq!(main_screen(&pc), mtt("A", 1));
-        let mut next = VirtualMonitor::new(pc.clone());
-        assert!(!next.ensure(&MODE).unwrap().primary);
-        assert_eq!(main_screen(&pc), "");
-        assert!(broken(&pc).is_empty(), "{:?}", broken(&pc));
-    }
-
-    #[test]
-    fn a_running_session_keeps_the_main_screen_when_others_come_and_go() {
-        let pc = two_screens();
-        let claims = Arc::<Claims>::default();
-        let sharing = || VirtualMonitor::sharing(pc.clone(), claims.clone(), None).as_main(true);
-        let (mut first, mut second) = (sharing(), sharing());
-        first.ensure(&MODE).unwrap();
-        assert!(!second.ensure(&MODE).unwrap().primary, "the first has it");
-        assert_eq!(main_screen(&pc), mtt("A", 1));
-        second.release();
-        assert_eq!(main_screen(&pc), mtt("A", 1));
-        second.ensure(&MODE).unwrap();
-        // Both end at once, as when the app quits: it goes back, once.
-        let moves = pc.0.lock().unwrap().moves;
-        claims.leave(&pc);
-        assert_eq!(main_screen(&pc), "");
-        second.release();
-        first.release();
-        claims.left(&pc);
-        assert_eq!(main_screen(&pc), "");
-        assert_eq!(pc.0.lock().unwrap().moves, moves + 1);
-        // One of two ends that way: the other has it again.
-        first.ensure(&MODE).unwrap();
-        second.ensure(&MODE).unwrap();
-        claims.leave(&pc);
-        second.release();
-        claims.left(&pc);
-        assert_eq!(main_screen(&pc), mtt("A", 1));
+        assert_eq!(pc.0.lock().unwrap().detached, [mtt("A", 1)]);
         assert!(broken(&pc).is_empty(), "{:?}", broken(&pc));
     }
 
     #[test]
     fn the_only_screen_of_a_pc_stays() {
-        let pc = fresh();
-        let mut v = VirtualMonitor::new(pc.clone()).as_main(true);
-        v.ensure(&MODE).unwrap();
-        // The other screen goes away while the device has the main one.
-        pc.0.lock().unwrap().headless = true;
-        v.release();
-        assert!(v.unfinished());
-        assert!(our_monitor_on_the_desktop(&pc));
-        pc.0.lock().unwrap().headless = false;
-        v.release();
-        assert!(!v.unfinished() && !our_monitor_on_the_desktop(&pc));
-        assert_eq!(main_screen(&pc), "");
-    }
-
-    #[test]
-    fn a_main_screen_chosen_in_settings_goes_back_too() {
-        let pc = fresh();
+        let pc = FakePc::with(|pc| {
+            pc.owned = vec!["A".into()];
+            pc.mons = vec![("A".into(), mtt("A", 1), String::new(), false)];
+        });
         let mut v = VirtualMonitor::new(pc.clone());
         v.ensure(&MODE).unwrap();
-        {
-            let mut pc = pc.0.lock().unwrap();
-            pc.main = mtt("A", 1);
-            pc.kept_main = mtt("A", 1);
-        }
+        // The other screen goes away during the session.
+        (pc.0.lock().unwrap().headless, pc.0.lock().unwrap().main) = (true, mtt("A", 1));
         v.release();
-        let pc = pc.0.lock().unwrap();
-        assert_eq!((pc.main.as_str(), pc.kept_main.as_str()), ("", ""));
-        assert!(pc.broken.is_empty(), "{:?}", pc.broken);
+        assert!(v.unfinished());
+        assert!(pc.0.lock().unwrap().detached.is_empty());
+        (pc.0.lock().unwrap().headless, pc.0.lock().unwrap().main) = (false, String::new());
+        v.release();
+        assert!(!v.unfinished());
+        assert_eq!(pc.0.lock().unwrap().detached, [mtt("A", 1)]);
     }
 
+    /// A PC whose user made the virtual monitor its main screen in Settings,
+    /// as the only one or next to others: a session streams it and leaves it.
     #[test]
-    fn the_screen_that_was_the_main_one_is_it_again() {
-        let ours = monitor("DISPLAY3", &mtt("A", 1), true);
-        // A PC without a monitor: Windows' placeholder has no path.
-        let empty = monitor("DISPLAY12", "", false);
-        let mut side = monitor("DISPLAY2", r"\\?\DISPLAY#SIDE#2", false);
-        side.rect.right = 1920;
-        side.rect.bottom = 1080;
-        let mut parsec = monitor("DISPLAY4", r"\\?\DISPLAY#PSCCDD0#4", false);
-        parsec.rect.right = 3840;
-        parsec.rect.bottom = 2160;
-        let was = |path: &str, name: &str| Borrowed {
-            pid: 1,
-            screen: mtt("A", 1),
-            was_path: path.into(),
-            was_name: name.into(),
-        };
-        let all = [ours.clone(), empty, side, parsec];
-        let name = |w: Option<&Borrowed>| stand_in(&all, w).map(|m| m.device_name.as_str());
-        assert_eq!(name(Some(&was("", "DISPLAY12"))), Some("DISPLAY12"));
-        // The names were handed out anew: the path counts.
-        let side = was(r"\\?\display#side#2", "DISPLAY12");
-        assert_eq!(name(Some(&side)), Some("DISPLAY2"));
-        // Gone, or never written down: a real screen before a virtual one.
-        let gone = was(r"\\?\DISPLAY#GONE#9", "DISPLAY9");
-        assert_eq!(name(Some(&gone)), Some("DISPLAY2"));
-        assert_eq!(name(None), Some("DISPLAY2"));
-        assert!(stand_in(&[ours], None).is_none());
-    }
-
-    /// Two sessions, one or both asking for the main screen, with failed
-    /// reads, locks and kills in any order: Windows never keeps ours as the
-    /// main screen, and once all is over the old one is back.
-    #[test]
-    fn the_main_screen_comes_back_in_any_order_of_events() {
-        for seed in 1..=400u64 {
-            let mut rng = crate::Rng::new(seed);
-            let pc = two_screens();
-            let mut claims = Arc::<Claims>::default();
-            let start = |claims: &Arc<Claims>, rng: &mut crate::Rng| {
-                let main = rng.below(3) > 0;
-                VirtualMonitor::sharing(pc.clone(), claims.clone(), None).as_main(main)
-            };
-            let mut runs = vec![start(&claims, &mut rng), start(&claims, &mut rng)];
-            let mut log = Vec::new();
-            for _ in 0..40 {
-                let event = rng.below(9);
-                let i = rng.below(2) as usize;
-                log.push((event, i));
-                match event {
-                    0..=2 => {
-                        let _ = runs[i].ensure(if event == 0 { &BIG } else { &MODE });
-                    }
-                    3 => runs[i].release(),
-                    4 => runs[i] = start(&claims, &mut rng),
-                    5 => pc.0.lock().unwrap().locked = rng.below(2) == 0,
-                    6 => pc.0.lock().unwrap().failed_lists = rng.below(4) as u32,
-                    7 => {
-                        claims.leave(&pc);
-                        runs[i].release();
-                        claims.left(&pc);
-                    }
-                    // Killed; the next process starts.
-                    _ => {
-                        std::mem::take(&mut runs)
-                            .into_iter()
-                            .for_each(std::mem::forget);
-                        claims = Arc::default();
-                        runs = vec![start(&claims, &mut rng), start(&claims, &mut rng)];
-                    }
-                }
-                let pc = pc.0.lock().unwrap();
-                assert_eq!(pc.kept_main, "", "seed {seed}, events {log:?}");
-                assert!(pc.broken.is_empty(), "seed {seed}: {:?}", pc.broken);
-            }
-            {
-                let mut pc = pc.0.lock().unwrap();
-                (pc.locked, pc.failed_lists) = (false, 0);
-            }
-            for r in &mut runs {
-                r.release();
-                assert!(!r.unfinished());
-            }
-            claims.tidy(&pc);
-            assert_eq!(main_screen(&pc), "", "seed {seed}, events {log:?}");
-        }
-    }
-
-    /// A PC whose user made the virtual monitor its main screen for good,
-    /// as the only one or next to others: that is theirs, whatever this app
-    /// is asked for and however it ends.
-    #[test]
-    fn a_main_screen_the_user_chose_for_good_is_left_alone() {
-        for (alone, main, killed) in [
-            (true, false, false),
-            (true, true, false),
-            (true, true, true),
-            (false, false, false),
-            (false, true, false),
-            (false, true, true),
-        ] {
+    fn a_main_screen_the_user_chose_is_left_alone() {
+        for alone in [true, false] {
             let pc = FakePc::with(|pc| {
                 pc.owned = vec!["A".into()];
                 pc.mons = vec![("A".into(), mtt("A", 1), "DISPLAY2".into(), true)];
-                (pc.main, pc.kept_main) = (mtt("A", 1), mtt("A", 1));
+                pc.main = mtt("A", 1);
                 pc.headless = alone;
             });
-            let claims = Arc::<Claims>::default();
-            let mut v = VirtualMonitor::sharing(pc.clone(), claims.clone(), None).as_main(main);
+            let mut v = VirtualMonitor::new(pc.clone());
             assert!(v.ensure(&MODE).unwrap().primary);
             // The device asks for another size.
-            v.ensure(&BIG).unwrap();
-            if killed {
-                std::mem::forget(v);
-            } else {
-                claims.leave(&pc);
-                v.release();
-                claims.left(&pc);
-                assert!(!v.unfinished());
-            }
-            claims.tidy(&pc);
+            let small = OutputMode {
+                width: 160,
+                height: 90,
+                ..MODE
+            };
+            assert!(v.ensure(&small).unwrap().primary);
+            v.release();
+            assert!(!v.unfinished());
             let pc = pc.0.lock().unwrap();
-            let at = format!("alone {alone}, main {main}, killed {killed}");
-            assert_eq!(pc.main, mtt("A", 1), "{at}");
-            assert_eq!((pc.kept_main.as_str(), pc.moves), (&*pc.main, 0), "{at}");
-            assert!(!pc.note && pc.detached.is_empty(), "{at}");
-            assert!(pc.broken.is_empty(), "{at}: {:?}", pc.broken);
+            assert_eq!(pc.main, mtt("A", 1), "alone {alone}");
+            assert!(pc.mons[0].3 && pc.detached.is_empty(), "alone {alone}");
+            assert!(pc.broken.is_empty(), "alone {alone}: {:?}", pc.broken);
         }
+    }
+
+    #[test]
+    fn turning_the_monitor_off_by_hand_spares_the_only_and_the_main_screen() {
+        let real = |main| monitor("DISPLAY1", r"\\?\DISPLAY#MAIN#1", main);
+        let ours = |name, main| monitor(name, &mtt("A", 1), main);
+        let off = |all: Vec<Monitor>| {
+            let m = own_monitor(all.clone()).unwrap();
+            (m.device_name.clone(), stays(&all, &m))
+        };
+        let (_, why) = off(vec![ours("DISPLAY2", true)]);
+        assert!(why.unwrap().contains("the only screen"));
+        let (_, why) = off(vec![real(false), ours("DISPLAY2", true)]);
+        assert!(why.unwrap().contains("the main screen"));
+        assert_eq!(
+            off(vec![real(true), ours("DISPLAY2", false)]),
+            ("DISPLAY2".into(), None)
+        );
+        // Of two, the one that is not the main screen.
+        assert_eq!(
+            off(vec![ours("DISPLAY2", true), ours("DISPLAY3", false)]),
+            ("DISPLAY3".into(), None)
+        );
     }
 }

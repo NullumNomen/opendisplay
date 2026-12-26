@@ -971,7 +971,7 @@ fn input_follows_a_monitor_that_moves_on_the_desktop() {
     let sender = Sender::start(at(addr));
     let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
     rx.pump(400);
-    // Another device's screen is no longer the main one.
+    // The user arranged the screens anew.
     *POSITION.lock().unwrap() = Some((-320, 40));
     rx.pump(1300);
     *POSITION.lock().unwrap() = None;
