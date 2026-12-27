@@ -1,7 +1,7 @@
 # od-receiver: OpenDisplay receiver for Windows
 
 A native Windows receiver for the [OpenDisplay](https://github.com/peetzweg/opendisplay)
-wire protocol (`pv` 3, [PROTOCOL.md](../../PROTOCOL.md)). A sender (the Mac app, or the Linux
+wire protocol (`pv` 3 plus the keyboard and mouse messages of `pv` 4, [PROTOCOL.md](../../PROTOCOL.md)). A sender (the Mac app, or the Linux
 sender) can use it to extend its desktop onto a Windows PC's screen. Rust on
 Win32/D3D11/Media Foundation, licensed GPL-3.0-only like the rest of the repository.
 
@@ -21,7 +21,7 @@ Win32/D3D11/Media Foundation, licensed GPL-3.0-only like the rest of the reposit
   firewall rules for that port and `port + 1`. A field tester ran two monitors this way on the
   original branch; it is not retested since.
 - H.264 only, at most 60 fps (the receiver sends no `videoCaps`). No windowed mode.
-- Trusted networks only. At `pv` 3 the protocol has no encryption and no authentication
+- Trusted networks only. The protocol has no encryption and no authentication
   (PROTOCOL.md §1): anyone on the LAN who can reach the port can stream to the screen and
   receive its input. Open the firewall on private networks only.
 
@@ -86,6 +86,17 @@ status, the decoder path and how to pick this PC in the sender.
 
 - **Quit:** the tray icon's **Quit od-receiver**, or **Alt+F4**. The receiver withdraws its
   Bonjour record, sends `closing` (given 500 ms) and waits up to 500 ms for the sender to hang up.
+- **Mouse and keyboard.** Over the picture the PC's mouse is the sender's: it moves without a
+  button held, clicks with the left, right and middle button, and scrolls. While the receiver's
+  window has the focus, its keyboard types on the sender too. The Windows key is Command and Alt
+  is Option; the sender's own layout, input method and key repeat apply. This needs a sender that
+  speaks `pv` 4 or later (the log's `welcome` line says so). An older one gets the left button
+  and the wheel only.
+- **Keys that stay on the PC:** F2, Alt+F4, and what Windows always keeps (Alt+Tab, Alt+Esc,
+  Ctrl+Esc, Ctrl+Alt+Del). While the keyboard goes to the sender, the Windows key and its
+  combinations do nothing on the PC. Alt+Tab to another window gives the keyboard back, and
+  everything still held is released on the sender, as it is on disconnecting, locking and
+  quitting.
 - **F2** toggles the timing overlay: net, decode, present and end-to-end times, queue, drops,
   the decoder path, ping RTT, and the sender's own health from its `ping`.
 - **Locking Windows** sends `sleeping` to the live sender, closes the listener and the UDP port,
@@ -291,11 +302,19 @@ fake-sender over loopback at 60 fps, 1080p, overlay off.
   a decodable image is rejected (no cursor until a valid one). The Windows pointer is hidden
   over the video, even while the sender's cursor is hidden, so a local mouse over the picture
   shows no pointer until it leaves it.
-- **Input.** Normalized to the video, not the screen. The left mouse button and the primary
-  touch contact send `touch`; the mouse and each touch pointer are tracked by id, and a contact
-  that ends always sends `ended` or `cancelled`. A contact that began on the video and moves
-  off it is clamped to its edge. The wheel sends `scroll` (one notch is 48
-  window pixels, scaled to video pixels). A pen sends `pencil` and `proximity`, and `touch`
+- **Input.** Normalized to the video, not the screen. The primary touch contact sends `touch`;
+  each touch pointer is tracked by id, and a contact that ends always sends `ended` or
+  `cancelled`. A contact or mouse drag that began on the video and moves off it is clamped to its
+  edge. The mouse sends `pointer` (absolute, at most one move every 4 ms, none while it rests),
+  the wheel `pointerScroll` (one notch is 48 window pixels, scaled to video pixels). Below pv 4
+  they degrade to `touch` for the left button and `scroll`, decided per drag. Mouse and touch
+  wait for each other's contact to end. The mouse needs no focus, as on any Windows window.
+- **Keyboard.** `key` carries the physical key, read as raw input while the window has the focus
+  and a picture is up. The receiver advertises `pv` 6 for it: a sender ignores keys from a lower
+  one. It never sends `pointerRelative` or `trackpadScroll`. Windows' own key repeat is not
+  forwarded. Losing the focus sends `inputReset`; keys released while Windows had the keyboard
+  (Ctrl+Alt+Del, a UAC prompt) are noticed within 100 ms of its return. Scroll Lock, Print
+  Screen, Pause, the Menu key and media keys have no counterpart in the message and are not sent. A pen sends `pencil` and `proximity`, and `touch`
   instead to a sender below pv 3, decided per stroke. The Linux sender drops `pencil` for now. A press that begins in the letterbox bars
   is ignored until it ends. Input `t` is stamped when the window handles the event and omitted
   until the clock offset is known.

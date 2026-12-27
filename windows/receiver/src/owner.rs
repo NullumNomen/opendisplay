@@ -20,14 +20,15 @@ use crate::cursor::{self, Cursor};
 use crate::net::{self, now_ms};
 use crate::stats;
 use opendisplay_proto::control::{
-    ControlMessage, CursorImg, Hello, Pencil, PencilPhase, Ping, Proximity, Touch, TouchPhase,
-    UpdateRequired,
+    ControlMessage, CursorImg, Hello, Pencil, PencilPhase, Ping, Pointer, Proximity, Scroll, Touch,
+    TouchPhase, UpdateRequired,
 };
-use opendisplay_proto::encode_frame;
+use opendisplay_proto::{encode_frame, version};
 use opendisplay_session::Now;
 use opendisplay_session::receiver::{
     ReceiverAction, ReceiverConfig, ReceiverEvent, ReceiverSession, VideoOut,
 };
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::mem::{Discriminant, discriminant};
@@ -73,6 +74,9 @@ const NEWCOMER_PROVES_WITHIN: Duration = Duration::from_secs(5);
 /// seen ([`State::unflowed`]): as long as silence takes to be death (§8.2), far beyond any
 /// queueing on a LAN.
 const UNFLOWED_FOR: Duration = Duration::from_secs(5);
+/// Moves of the mouse go out at most this often: some report 1000 a second, more than any sender
+/// draws and enough small packets to disturb Wi-Fi.
+const MOUSE_EVERY: Duration = Duration::from_millis(4);
 /// Newcomers parked at once; the oldest goes first.
 pub const NEWCOMERS: usize = 4;
 
@@ -160,6 +164,9 @@ pub struct Shared {
     /// Set by the render thread: video decodes in software, so `hello` announces a lower
     /// ceiling ([`crate::path::ceiling`]). A change comes with [`Cmd::Rehello`].
     pub software_decode: AtomicBool,
+    /// The live sender takes this PC's keys (its `welcome` said so), so the window may keep the
+    /// Windows key from Windows.
+    pub takes_keys: AtomicBool,
 }
 
 impl Shared {
@@ -241,7 +248,10 @@ pub fn spawn(
         .enable_all()
         .build()?;
     let st = State {
-        sess: ReceiverSession::new(ReceiverConfig::new(Hello::default())),
+        sess: ReceiverSession::new(ReceiverConfig {
+            pv: version::PV_HARDWARE_INPUT,
+            ..ReceiverConfig::new(Hello::default())
+        }),
         start: Instant::now(),
         shared,
         work,
@@ -265,6 +275,8 @@ pub fn spawn(
         locked: cfg.locked,
         halted: false,
         stroke: None,
+        mouse_as_touch: false,
+        mouse: Mouse::default(),
         held: Held::default(),
         kf: encode_frame(&ControlMessage::Kf.to_payload().expect("kf serializes")),
         warned: 0,
@@ -346,6 +358,9 @@ struct State {
     /// Whether the stylus stroke in progress goes out as `pencil` (decided at its `down`), so a
     /// `welcome` that arrives mid-stroke cannot switch it to another message type.
     stroke: Option<bool>,
+    /// The mouse drag in progress goes out as `touch`, for the same reason.
+    mouse_as_touch: bool,
+    mouse: Mouse,
     held: Held,
     /// A `kf` request on the wire: the session asks for one by itself when video arrives, and a
     /// halted connection gets none.
@@ -427,8 +442,16 @@ async fn run(
                     st.rehello("cursor listener stopped");
                 }
             },
+            _ = due(st.mouse.due()) => st.flush_mouse(),
             _ = tick.tick() => st.tick(),
         }
+    }
+}
+
+async fn due(at: Option<Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -517,6 +540,8 @@ impl State {
             .generation
             .store(self.generation, Ordering::Release);
         self.shared.cursor.clear();
+        self.shared.takes_keys.store(false, Ordering::Release);
+        self.mouse = Mouse::default();
         // The overlay and `stats` describe this sender only, never the last one's numbers.
         *self.shared.link.lock().unwrap() = Link::default();
         self.post(Work::Session {
@@ -656,6 +681,7 @@ impl State {
         drop(self.sess.update_hello(hello));
         self.halted = false;
         self.stroke = None;
+        self.mouse_as_touch = false;
         self.held = Held::default();
         self.warned = 0;
         self.drops = 0;
@@ -709,6 +735,9 @@ impl State {
             }) | ControlMessage::Pencil(Pencil {
                 phase: PencilPhase::Move | PencilPhase::Hover,
                 ..
+            }) | ControlMessage::Pointer(Pointer {
+                phase: TouchPhase::Moved,
+                ..
             })
         );
         if let (Some(_), ReceiverAction::Send(b)) = (&self.conn, self.sess.control(msg)) {
@@ -747,7 +776,18 @@ impl State {
                     }
                 }
                 ReceiverAction::Welcome(w) => {
-                    log::info!("welcome: sender pv {}, min {}", w.pv, w.min)
+                    let keys = self.sess.sender_accepts_hardware_input();
+                    self.shared.takes_keys.store(keys, Ordering::Release);
+                    log::info!(
+                        "welcome: sender pv {}, min {}; {}",
+                        w.pv,
+                        w.min,
+                        if keys {
+                            "it takes this PC's keyboard and mouse"
+                        } else {
+                            "it takes touch only, no keys"
+                        }
+                    );
                 }
                 ReceiverAction::SenderOutdated {
                     sender_pv,
@@ -862,6 +902,8 @@ impl State {
     /// position: best effort for a connection about to go or to stop taking input.
     fn release(&mut self) -> Vec<u8> {
         self.stroke = None;
+        self.mouse_as_touch = false;
+        self.mouse = Mouse::default();
         let mut bytes = Vec::new();
         for m in self.held.release() {
             if let ReceiverAction::Send(b) = self.sess.control(&m) {
@@ -967,9 +1009,15 @@ impl State {
                 if self.conn.is_none() || self.halted || generation != self.generation {
                     return;
                 }
+                let Some(msg) = self.hardware(*msg) else {
+                    return;
+                };
+                if self.mouse.waits(&msg, Instant::now()) {
+                    return;
+                }
                 let t = self.sess.clock().to_sender(at);
                 let now = self.sess.sender_accepts_pencil();
-                let pencil = match &*msg {
+                let pencil = match &msg {
                     ControlMessage::Pencil(p) => match p.phase {
                         PencilPhase::Down => *self.stroke.insert(now),
                         PencilPhase::Move => self.stroke.unwrap_or(now),
@@ -978,7 +1026,11 @@ impl State {
                     },
                     _ => now,
                 };
-                if let Some(m) = net::for_sender(*msg, pencil, t) {
+                if let Some(m) = net::for_sender(msg, pencil, t) {
+                    if !matches!(m, ControlMessage::Pointer(_)) {
+                        // What the mouse did before stays before.
+                        self.flush_mouse();
+                    }
                     self.send(&m);
                     self.held.sent(&m);
                 }
@@ -1020,6 +1072,45 @@ impl State {
             }
             // Handled by the loop, which stops after them.
             Cmd::Quit(_) | Cmd::Down(_) => {}
+        }
+    }
+
+    /// The mouse and keyboard as the live sender takes them. One that does not know them gets the
+    /// left button as `touch` and the wheel as `scroll`, as from every receiver before, and
+    /// nothing of the rest (None). A drag keeps the form it began in.
+    fn hardware(&mut self, msg: ControlMessage) -> Option<ControlMessage> {
+        let takes = self.sess.sender_accepts_hardware_input();
+        match msg {
+            ControlMessage::Pointer(p) if !takes || self.mouse_as_touch => {
+                match p.phase {
+                    TouchPhase::Began if p.button == 1 => self.mouse_as_touch = true,
+                    TouchPhase::Moved if self.mouse_as_touch => {}
+                    TouchPhase::Ended | TouchPhase::Cancelled
+                        if self.mouse_as_touch && p.button == 1 =>
+                    {
+                        self.mouse_as_touch = false;
+                    }
+                    _ => return None,
+                }
+                Some(ControlMessage::Touch(Touch {
+                    phase: p.phase,
+                    x: p.x,
+                    y: p.y,
+                    t: None,
+                }))
+            }
+            ControlMessage::PointerScroll(s) if !takes => {
+                Some(ControlMessage::Scroll(Scroll { dx: s.dx, dy: s.dy }))
+            }
+            ControlMessage::Key(_) | ControlMessage::InputReset if !takes => None,
+            m => Some(m),
+        }
+    }
+
+    /// Sends the mouse's move that was held back, if any.
+    fn flush_mouse(&mut self) {
+        if let Some(m) = self.mouse.take(Instant::now()) {
+            self.send(&m);
         }
     }
 
@@ -1179,6 +1270,48 @@ impl Flows {
     }
 }
 
+/// Spaces out the mouse's moves ([`MOUSE_EVERY`]). The first after a pause goes at once; of
+/// those that come too soon the newest goes when it is due.
+#[derive(Default)]
+struct Mouse {
+    /// When the last one went out.
+    sent: Option<Instant>,
+    held_back: Option<ControlMessage>,
+}
+
+impl Mouse {
+    /// Whether `m` is a move that comes too soon, now held back. A `pointer` that goes out
+    /// carries a newer position than one held back, which is dropped.
+    fn waits(&mut self, m: &ControlMessage, now: Instant) -> bool {
+        let ControlMessage::Pointer(p) = m else {
+            return false;
+        };
+        self.held_back = None;
+        if p.phase != TouchPhase::Moved {
+            return false;
+        }
+        if self.sent.is_some_and(|t| now < t + MOUSE_EVERY) {
+            self.held_back = Some(m.clone());
+            return true;
+        }
+        self.sent = Some(now);
+        false
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.held_back
+            .as_ref()
+            .and(self.sent)
+            .map(|t| t + MOUSE_EVERY)
+    }
+
+    fn take(&mut self, now: Instant) -> Option<ControlMessage> {
+        let m = self.held_back.take()?;
+        self.sent = Some(now);
+        Some(m)
+    }
+}
+
 /// Contacts the live sender was told began and has not yet seen end (§6.1), as sent (after the
 /// pencil to touch fallback), so a connection that goes or stops taking input can be told they
 /// ended instead of keeping a button or a stroke down.
@@ -1187,6 +1320,9 @@ struct Held {
     touch: Option<(f64, f64)>,
     pencil: Option<Pencil>,
     near: Option<(f64, f64)>,
+    /// Keys by usage, and mouse buttons.
+    keys: BTreeSet<u32>,
+    buttons: BTreeSet<u32>,
 }
 
 impl Held {
@@ -1203,14 +1339,31 @@ impl Held {
                 PencilPhase::Hover => {}
             },
             ControlMessage::Proximity(p) => self.near = p.entering.then_some((p.x, p.y)),
+            ControlMessage::Key(k) if k.down => drop(self.keys.insert(k.code)),
+            ControlMessage::Key(k) => drop(self.keys.remove(&k.code)),
+            ControlMessage::Pointer(p) => match p.phase {
+                TouchPhase::Began => drop(self.buttons.insert(p.button)),
+                TouchPhase::Ended | TouchPhase::Cancelled => drop(self.buttons.remove(&p.button)),
+                TouchPhase::Moved => {}
+            },
+            ControlMessage::InputReset => {
+                self.keys.clear();
+                self.buttons.clear();
+            }
             _ => {}
         }
     }
 
     /// What ends them all where they were last: the touch cancelled (not ended, so it is no
-    /// click), the pen lifted (`pencil` has no cancel), the pen out of range.
+    /// click), the pen lifted (`pencil` has no cancel), the pen out of range, keys and mouse
+    /// buttons all at once.
     fn release(&mut self) -> Vec<ControlMessage> {
         let mut out = Vec::new();
+        if !(self.keys.is_empty() && self.buttons.is_empty()) {
+            self.keys.clear();
+            self.buttons.clear();
+            out.push(ControlMessage::InputReset);
+        }
         if let Some((x, y)) = self.touch.take() {
             out.push(ControlMessage::Touch(Touch {
                 phase: TouchPhase::Cancelled,

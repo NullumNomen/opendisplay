@@ -24,6 +24,14 @@ Start it
   needs TCP port 9000; UDP port 9001 carries the cursor.
 - Then pick this PC in the sender. Quit with the tray icon's menu or Alt+F4.
 
+Mouse and keyboard
+- With a sender that takes them (protocol 4 or later), this PC's mouse and
+  keyboard work on the other computer. The Windows key is Command, Alt is
+  Option.
+- Alt+Tab to another window gives the keyboard back to this PC. F2 (timing
+  overlay) and Alt+F4 (quit) always stay here.
+- An older sender gets the left mouse button and the wheel only.
+
 The stream is not encrypted. Use it only on a network you trust.
 
 Setup, configuration and troubleshooting:

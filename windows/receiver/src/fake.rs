@@ -280,7 +280,14 @@ pub mod window {
             Hwnd
         }
 
-        pub fn set_video(&self, _rect: (u32, u32, u32, u32), _size: Option<(u32, u32)>, _g: u64) {}
+        pub fn set_video(
+            &self,
+            _rect: (u32, u32, u32, u32),
+            _size: Option<(u32, u32)>,
+            _generation: u64,
+            _keys: bool,
+        ) {
+        }
 
         pub fn hide(&self) {
             self.hidden

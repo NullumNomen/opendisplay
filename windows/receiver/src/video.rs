@@ -602,7 +602,7 @@ fn run(
             presenter.clear_cursor();
             sprite = None;
             pl.reset();
-            ui.set_video(presenter.video_rect, None, generation);
+            ui.set_video(presenter.video_rect, None, generation, false);
             peer = None;
             reported = None;
             (pending, shown, dirty) = (None, None, true);
@@ -656,7 +656,7 @@ fn run(
                                 {
                                     log::warn!("cursor sprite rejected: {e}");
                                 }
-                                ui.set_video(presenter.video_rect, None, generation);
+                                ui.set_video(presenter.video_rect, None, generation, false);
                                 let software = path == Path::Software;
                                 pl.switch(gpu, software, describe(path, &adapters));
                                 if shared.software_decode.swap(software, Ordering::AcqRel)
@@ -685,7 +685,7 @@ fn run(
                 pl.reset();
                 (pending, shown, dirty) = (None, None, true);
                 presenter.set_status(Status::Failed(&why));
-                ui.set_video(presenter.video_rect, None, generation);
+                ui.set_video(presenter.video_rect, None, generation, false);
             }
             Ok(Work::Sprite) => {
                 if let Some((g, img)) = sprite_in
@@ -766,7 +766,8 @@ fn run(
                     (dirty, drawn_cursor, retry, busy_since) = (false, c, None, None);
                     present_failures = 0;
                     // Input is taken against this picture, for this generation only.
-                    ui.set_video(presenter.video_rect, size, generation);
+                    let keys = shared.takes_keys.load(Ordering::Acquire);
+                    ui.set_video(presenter.video_rect, size, generation, keys);
                     if let Some(d) = pending.take() {
                         pl.presented(d.cap, t0.elapsed());
                         if reported.replace(d.epoch) != Some(d.epoch) {

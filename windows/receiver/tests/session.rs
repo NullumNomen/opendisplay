@@ -7,7 +7,7 @@
 use od_windows_receiver::owner::{self, Cmd, Config, Hooks, Shared, Work};
 use od_windows_receiver::{cursor::Cursor, net};
 use opendisplay_proto::control::{
-    ControlMessage, Pencil, PencilPhase, Proximity, Touch, TouchPhase,
+    ControlMessage, Key, Pencil, PencilPhase, Pointer, PointerScroll, Proximity, Touch, TouchPhase,
 };
 use opendisplay_proto::video::{AccessUnit, access_units};
 use opendisplay_proto::{Deframer, encode_frame};
@@ -278,7 +278,7 @@ fn hello_first_then_ping_and_input_in_the_sender_clock() {
     let hello = c.recv().unwrap();
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["id"], "test-id");
-    assert_eq!(hello["pv"], 3);
+    assert_eq!(hello["pv"], 6);
     assert_eq!(hello["panel"]["pixelsWide"], 2560);
     assert!(hello.get("cursorPort").is_none(), "no UDP socket");
 
@@ -1556,6 +1556,240 @@ fn a_failed_decoder_lets_its_sender_go_mid_drag() {
     let got = rx.frames(Duration::from_millis(300));
     assert_eq!(got.len(), 1, "a new connection decodes again");
     assert!(got[0].generation > idle.0);
+}
+
+fn pointer(phase: TouchPhase, button: u32, x: f64) -> ControlMessage {
+    ControlMessage::Pointer(Pointer {
+        phase,
+        x,
+        y: 0.5,
+        button,
+        clicks: 1,
+        modifiers: 0,
+    })
+}
+
+fn key(code: u32, down: bool) -> ControlMessage {
+    ControlMessage::Key(Key {
+        code,
+        down,
+        modifiers: 0,
+    })
+}
+
+/// What `msgs` become for the sender: `type`, and `phase` if there is one. A `hello` marks the
+/// end.
+fn becomes(rx: &Rx, c: &mut Client, msgs: Vec<ControlMessage>) -> Vec<String> {
+    for m in msgs {
+        rx.input(m);
+        // Not held back for coming too soon after the last.
+        thread::sleep(Duration::from_millis(6));
+    }
+    rx.cmd.send(Cmd::Rehello).unwrap();
+    let mut got = Vec::new();
+    loop {
+        let m = c.recv_input();
+        if m["type"] == "hello" {
+            return got;
+        }
+        let kind = m["type"].as_str().unwrap();
+        got.push(match m["phase"].as_str() {
+            Some(p) => format!("{kind} {p}"),
+            None => kind.to_owned(),
+        });
+    }
+}
+
+/// The mouse and keyboard reach a sender from pv 4 on as they are. An older one gets what it
+/// always got: the left button as `touch`, the wheel as `scroll`.
+#[test]
+fn mixed_versions_degrade_the_mouse_and_keyboard() {
+    use TouchPhase::{Began, Ended, Moved};
+    let everything = || {
+        vec![
+            pointer(Moved, 1, 0.1),
+            pointer(Began, 1, 0.1),
+            pointer(Moved, 1, 0.2),
+            pointer(Ended, 1, 0.2),
+            pointer(Began, 2, 0.2),
+            pointer(Moved, 2, 0.3),
+            pointer(Ended, 2, 0.3),
+            ControlMessage::PointerScroll(PointerScroll {
+                dx: 0.0,
+                dy: 48.0,
+                modifiers: 0,
+            }),
+            key(4, true),
+            key(4, false),
+            ControlMessage::InputReset,
+        ]
+    };
+    let rx = start(false);
+    let mut c = Client::connect(rx.port);
+    c.recv().unwrap();
+    let old = ["touch began", "touch moved", "touch ended", "scroll"];
+    assert_eq!(becomes(&rx, &mut c, everything()), old, "no welcome");
+    assert!(!rx.shared.takes_keys.load(Ordering::Acquire));
+    welcome(&rx, &mut c, json!({"type": "welcome", "pv": 3, "min": 1}));
+    assert_eq!(becomes(&rx, &mut c, everything()), old, "pv 3");
+    assert!(!rx.shared.takes_keys.load(Ordering::Acquire));
+    welcome(&rx, &mut c, json!({"type": "welcome", "pv": 6, "min": 1}));
+    assert!(rx.shared.takes_keys.load(Ordering::Acquire));
+    assert_eq!(
+        becomes(&rx, &mut c, everything()),
+        [
+            "pointer moved",
+            "pointer began",
+            "pointer moved",
+            "pointer ended",
+            "pointer began",
+            "pointer moved",
+            "pointer ended",
+            "pointerScroll",
+            "key",
+            "key",
+            "inputReset"
+        ]
+    );
+    // The next sender has not said what it takes.
+    let mut b = Client::connect(rx.port);
+    b.recv().unwrap();
+    b.send(json!({"type": "ping"}));
+    assert_eq!(b.recv_input()["type"], "hello", "adopted");
+    assert!(!rx.shared.takes_keys.load(Ordering::Acquire));
+}
+
+/// The sender reads what the Mac's decoder requires (Shared/HardwareInput.swift), to the letter.
+#[test]
+fn mouse_and_keyboard_on_the_wire() {
+    let rx = start(false);
+    let mut c = Client::connect(rx.port);
+    c.recv().unwrap();
+    welcome(&rx, &mut c, json!({"type": "welcome", "pv": 6, "min": 1}));
+    rx.input(ControlMessage::Pointer(Pointer {
+        phase: TouchPhase::Began,
+        x: 0.25,
+        y: 0.5,
+        button: 2,
+        clicks: 1,
+        modifiers: 1 << 20,
+    }));
+    assert_eq!(
+        c.recv_input(),
+        json!({"type": "pointer", "phase": "began", "x": 0.25, "y": 0.5,
+               "button": 2, "clicks": 1, "mod": 1 << 20})
+    );
+    rx.input(key(4, true));
+    assert_eq!(
+        c.recv_input(),
+        json!({"type": "key", "code": 4, "down": true, "mod": 0})
+    );
+}
+
+/// A drag that began before `welcome` arrived ends in the form it began in, or the sender would
+/// keep the button down.
+#[test]
+fn a_drag_keeps_its_form_when_welcome_arrives_late() {
+    use TouchPhase::{Began, Ended, Moved};
+    let rx = start(false);
+    let mut c = Client::connect(rx.port);
+    c.recv().unwrap();
+    assert_eq!(
+        becomes(&rx, &mut c, vec![pointer(Began, 1, 0.1)]),
+        ["touch began"]
+    );
+    welcome(&rx, &mut c, json!({"type": "welcome", "pv": 6, "min": 1}));
+    let rest = vec![
+        pointer(Moved, 1, 0.2),
+        pointer(Ended, 1, 0.2),
+        pointer(Moved, 1, 0.3),
+    ];
+    assert_eq!(
+        becomes(&rx, &mut c, rest),
+        ["touch moved", "touch ended", "pointer moved"]
+    );
+}
+
+/// Keys and mouse buttons that are down are released before the sender hears that this receiver
+/// goes: on a lock, on quitting (Alt+F4) and when another sender takes over. Nothing is released
+/// that is up already.
+#[test]
+fn held_keys_and_buttons_are_released_before_goodbye() {
+    let ready = |rx: &Rx| {
+        let mut c = Client::connect(rx.port);
+        c.recv().unwrap();
+        c.send(json!({"type": "ping"}));
+        welcome(rx, &mut c, json!({"type": "welcome", "pv": 6, "min": 1}));
+        c
+    };
+    // Down to the end of the connection; the hello of an adoption is of no interest.
+    let rest = |c: &mut Client| -> Vec<String> {
+        std::iter::from_fn(|| c.recv())
+            .map(|m| m["type"].as_str().unwrap().to_owned())
+            .filter(|t| !["ping", "kf", "hello"].contains(&t.as_str()))
+            .collect()
+    };
+    let mut rx = start(false);
+    let mut a = ready(&rx);
+    rx.input(key(227, true));
+    let mut b = ready(&rx);
+    assert_eq!(rest(&mut a), ["key", "inputReset"], "taken over");
+
+    rx.input(pointer(TouchPhase::Began, 2, 0.5));
+    rx.cmd.send(Cmd::Lock(true)).unwrap();
+    assert_eq!(
+        rest(&mut b),
+        ["pointer", "inputReset", "sleeping"],
+        "locked"
+    );
+
+    rx.cmd.send(Cmd::Lock(false)).unwrap();
+    wait_for(|| rx.adverts().last() == Some(&true));
+    let mut c = ready(&rx);
+    rx.input(key(4, true));
+    rx.input(key(4, false));
+    rx.quit();
+    assert_eq!(rest(&mut c), ["key", "key", "closing"], "nothing held");
+}
+
+/// A mouse that reports far more often than any screen draws: its moves are spaced out, none is
+/// late for a click, and the last position always arrives.
+#[test]
+fn a_fast_mouse_is_spaced_out() {
+    use TouchPhase::{Began, Moved};
+    let rx = start(false);
+    let mut c = Client::connect(rx.port);
+    c.recv().unwrap();
+    welcome(&rx, &mut c, json!({"type": "welcome", "pv": 6, "min": 1}));
+    let t = Instant::now();
+    for i in 0..200 {
+        rx.input(pointer(Moved, 1, i as f64 / 1000.0));
+        thread::sleep(Duration::from_millis(1));
+    }
+    let took = t.elapsed();
+    let (mut n, mut last) = (0, 0.0);
+    while last < 0.199 {
+        let m = c.recv_input();
+        assert_eq!(m["type"], "pointer");
+        let x = m["x"].as_f64().unwrap();
+        assert!(x > last || n == 0, "in order");
+        (n, last) = (n + 1, x);
+    }
+    let most = took.as_millis() / 4 + 2;
+    assert!(n as u128 <= most, "{n} moves in {took:?}");
+    // A held-back move is not sent after the click that carries a newer place, and goes before a
+    // key.
+    thread::sleep(Duration::from_millis(6));
+    rx.input(pointer(Moved, 1, 0.3));
+    rx.input(pointer(Moved, 1, 0.4));
+    rx.input(pointer(Began, 1, 0.5));
+    rx.input(pointer(Moved, 1, 0.6));
+    rx.input(key(4, true));
+    let got: Vec<_> = std::iter::from_fn(|| Some(c.recv_input()))
+        .take_while(|m| m["type"] != "key")
+        .map(|m| m["x"].as_f64().unwrap())
+        .collect();
+    assert_eq!(got, [0.3, 0.5, 0.6]);
 }
 
 /// Contacts in progress end before the sender goes, at their last position: on a takeover the

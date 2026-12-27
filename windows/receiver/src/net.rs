@@ -46,7 +46,7 @@ pub fn hello(
         }),
         device: Some("Windows".into()),
         id: Some(id.into()),
-        pv: Some(version::PV),
+        pv: Some(version::PV_HARDWARE_INPUT),
         display_max_frame_rate: Some(refresh_hz),
         max_encode_wide: Some(max.0),
         max_encode_high: Some(max.1),
@@ -130,7 +130,7 @@ impl Advert {
                 .unwrap_or_else(|_| "od-receiver".into())
                 .to_lowercase()
         );
-        let pv = version::PV.to_string();
+        let pv = version::PV_HARDWARE_INPUT.to_string();
         let info = mdns_sd::ServiceInfo::new(
             &format!("{SERVICE_TYPE}.local."),
             name,
@@ -170,7 +170,7 @@ mod tests {
             serde_json::from_slice::<Value>(&payload).unwrap(),
             json!({"type":"hello","pixelsWide":2560,"pixelsHigh":1440,"scale":1.5,
                    "panel":{"pixelsWide":2560,"pixelsHigh":1440,"scale":1.5},
-                   "device":"Windows","id":"abc","pv":3,"displayMaxFrameRate":144,
+                   "device":"Windows","id":"abc","pv":6,"displayMaxFrameRate":144,
                    "maxEncodeWide":4096,"maxEncodeHigh":2304,"cursorPort":9001})
         );
         // What a sender's parser makes of it (§6.7).

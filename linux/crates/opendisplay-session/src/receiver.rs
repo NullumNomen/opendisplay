@@ -14,8 +14,12 @@ use crate::{CloseReason, LIVENESS_TIMEOUT, Now, PING_INTERVAL, Warned};
 
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
-    /// Sent on every connection. `pv` is forced to this crate's version.
+    /// Sent on every connection. Its `pv` is forced to [`ReceiverConfig::pv`].
     pub hello: Hello,
+    /// What `hello` advertises: `version::PV`, or
+    /// `version::PV_HARDWARE_INPUT` for a receiver that sends its keyboard and
+    /// mouse. A sender ignores those from a lower `pv`.
+    pub pv: u32,
     /// Oldest sender `pv` this receiver works with; a lower `welcome.pv`
     /// yields [`ReceiverAction::SenderOutdated`].
     pub min_sender_pv: u32,
@@ -32,6 +36,7 @@ impl ReceiverConfig {
     pub fn new(hello: Hello) -> Self {
         Self {
             hello,
+            pv: version::PV,
             min_sender_pv: version::MIN_PEER_PV,
             ping_interval: PING_INTERVAL,
             first_ping_after: Duration::from_secs(1),
@@ -134,7 +139,7 @@ pub struct ReceiverSession {
 
 impl ReceiverSession {
     pub fn new(mut cfg: ReceiverConfig) -> Self {
-        cfg.hello.pv = Some(version::PV);
+        cfg.hello.pv = Some(cfg.pv);
         Self {
             cfg,
             connected: false,
@@ -176,7 +181,7 @@ impl ReceiverSession {
     /// stream restarts with new SPS/PPS + IDR.
     pub fn update_hello(&mut self, hello: Hello) -> Vec<ReceiverAction> {
         self.cfg.hello = hello;
-        self.cfg.hello.pv = Some(version::PV);
+        self.cfg.hello.pv = Some(self.cfg.pv);
         if self.connected {
             vec![self.control(&ControlMessage::Hello(self.cfg.hello.clone()))]
         } else {
@@ -201,6 +206,11 @@ impl ReceiverSession {
     /// Pencil fallback rule (§6.1).
     pub fn sender_accepts_pencil(&self) -> bool {
         version::sender_accepts_pencil(self.sender_pv())
+    }
+
+    /// Whether keyboard and mouse messages may be sent; not before `welcome`.
+    pub fn sender_accepts_hardware_input(&self) -> bool {
+        version::sender_accepts_hardware_input(self.sender_pv())
     }
 
     pub fn handle(&mut self, now: Now, event: ReceiverEvent<'_>) -> Vec<ReceiverAction> {

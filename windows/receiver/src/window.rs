@@ -6,9 +6,12 @@
 //! The decode thread presents into the window (DXGI allows presenting from any thread) and polls
 //! the flags in [`Ui`].
 
-use crate::contact::{Act, At, Contacts, Pointer};
+use crate::contact::{Act, At, Clicks, Contacts};
+use crate::keys::{self, Keyboard};
 use crate::monitor::{self, MonitorInfo};
-use opendisplay_proto::control::{ControlMessage, Pencil, PencilPhase, Proximity, Scroll, Touch};
+use opendisplay_proto::control::{
+    ControlMessage, Pencil, PencilPhase, PointerScroll, Proximity, Touch,
+};
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_void;
 use std::io;
@@ -23,10 +26,18 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
     WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_F2};
+use windows::Win32::UI::Input::Ime::ImmDisableIME;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX,
+    MapVirtualKeyW, ReleaseCapture, SetCapture, VK_CAPITAL, VK_F2,
+};
 use windows::Win32::UI::Input::Pointer::{
     GetPointerInfo, GetPointerPenInfo, GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_PRIMARY,
     POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
+    RIDEV_NOHOTKEYS, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW,
@@ -53,6 +64,10 @@ const MENU_QUIT: usize = 1;
 const POINTER_MESSAGE_FLAG_CANCELED: usize = 0x8000;
 /// Asks Windows again for the lock state while it is unknown.
 const LOCK_TIMER: usize = 1;
+/// While a key is down that the sender was told of: looks whether it still is
+/// ([`Keyboard::gone`]).
+const KEYS_TIMER: usize = 2;
+const KEYS_EVERY_MS: u32 = 100;
 
 /// What the UI thread reports to the app. The handler runs on the UI thread and must not block
 /// for long.
@@ -95,6 +110,8 @@ struct Shown {
     size: u64,
     /// The session generation the picture belongs to.
     generation: u64,
+    /// Its sender takes this PC's keys.
+    keys: bool,
 }
 
 impl Ui {
@@ -103,8 +120,14 @@ impl Ui {
     }
 
     /// Records what is on screen: the video's client rect and decoded size for session
-    /// `generation`, or None without video.
-    pub fn set_video(&self, rect: (u32, u32, u32, u32), size: Option<(u32, u32)>, generation: u64) {
+    /// `generation`, or None without video. `keys`: that sender takes this PC's keyboard.
+    pub fn set_video(
+        &self,
+        rect: (u32, u32, u32, u32),
+        size: Option<(u32, u32)>,
+        generation: u64,
+        keys: bool,
+    ) {
         let (rect, size) = size.map_or((0, 0), |s| {
             let r = rect.0 as u64
                 | (rect.1 as u64) << 16
@@ -118,9 +141,10 @@ impl Ui {
                 rect,
                 size,
                 generation,
+                keys,
             },
         );
-        if old.rect != rect {
+        if (old.rect, old.keys) != (rect, keys) {
             let gone = WPARAM((rect == 0) as usize);
             // SAFETY: posting to our own window; nothing waits for it.
             let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_VIDEO, gone, LPARAM(0)) };
@@ -180,6 +204,10 @@ struct State {
     monitor: Option<MonitorInfo>,
     on_event: Box<dyn FnMut(Event)>,
     contacts: Contacts,
+    clicks: Clicks,
+    keyboard: Keyboard,
+    /// The keyboard's raw input comes here, and Windows leaves the Windows key alone.
+    grabbed: bool,
 }
 
 thread_local! {
@@ -192,6 +220,10 @@ pub fn spawn(on_event: impl FnMut(Event) + Send + 'static) -> io::Result<Arc<Ui>
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().name("ui".into()).spawn(move || {
         let m = monitor::current().ok();
+        // The sender's input method composes text. One here would open its window over the
+        // picture for keys that are on their way to the sender.
+        // SAFETY: turns the input method off for this thread, before it has a window.
+        let _ = unsafe { ImmDisableIME(0) };
         match create(m) {
             Ok(hwnd) => {
                 // Without lock notifications a locked screen would keep serving: refuse to start.
@@ -227,6 +259,9 @@ pub fn spawn(on_event: impl FnMut(Event) + Send + 'static) -> io::Result<Arc<Ui>
                     monitor: m,
                     on_event: Box::new(on_event),
                     contacts: Contacts::default(),
+                    clicks: Clicks::default(),
+                    keyboard: Keyboard::default(),
+                    grabbed: false,
                 }));
                 tray(hwnd, NIM_ADD);
                 let _ = tx.send(Ok(ui));
@@ -416,30 +451,58 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = unsafe { ReleaseCapture() };
             }
             refresh_cursor(hwnd);
+            // SAFETY: asks which window of this thread has the keyboard.
+            grab_keyboard(hwnd, unsafe { GetFocus() } == hwnd);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
-            if touch(Pointer::Mouse, Act::Down, Some((mx, my))) {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            // Held until the last button is up, so a drag may leave the window.
+            if mouse(Act::Down, button(msg), (mx, my)) {
                 // SAFETY: capturing the mouse for our own window.
                 unsafe { SetCapture(hwnd) };
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            touch(Pointer::Mouse, Act::Move, Some((mx, my)));
+            mouse(Act::Move, 1, (mx, my));
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            touch(Pointer::Mouse, Act::Up, Some((mx, my)));
-            // SAFETY: releasing our own capture. The contact already ended, so the resulting
-            // WM_CAPTURECHANGED sends nothing.
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            mouse(Act::Up, button(msg), (mx, my));
+            if !STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.contacts.mouse_down())) {
+                // SAFETY: releasing our own capture. The buttons are up already, so the
+                // resulting WM_CAPTURECHANGED sends nothing.
+                let _ = unsafe { ReleaseCapture() };
+            }
+            LRESULT(0)
+        }
+        // Not when a second button captures for the window that has the capture.
+        WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => {
+            mouse_cancel();
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            grab_keyboard(hwnd, true);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            // SAFETY: releasing our own capture, if we hold it: a drag ends with the focus.
             let _ = unsafe { ReleaseCapture() };
+            grab_keyboard(hwnd, false);
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => {
-            touch(Pointer::Mouse, Act::Cancel, None);
+        WM_INPUT => {
+            raw_input(hwnd, lp);
+            // SAFETY: default handling, which frees the input.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_TIMER if wp.0 == KEYS_TIMER => {
+            release_gone_keys(hwnd);
             LRESULT(0)
         }
+        // Alt alone, or Alt with a letter, would open a menu this window does not have: it beeps
+        // and takes the next key.
+        WM_SYSCOMMAND if wp.0 & 0xFFF0 == SC_KEYMENU as usize => LRESULT(0),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             scroll(msg == WM_MOUSEHWHEEL, (wp.0 >> 16) as i16 as f64);
             LRESULT(0)
@@ -488,9 +551,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-/// Mouse / touch contact `act` at client pixel `px` (None: position unknown). A contact that
+/// Touch contact `act` of pointer `p` at client pixel `px` (None: position unknown). A contact that
 /// begins outside the video is ignored until it ends. Returns true if a phase was sent.
-fn touch(p: Pointer, act: Act, px: Option<(i32, i32)>) -> bool {
+fn touch(p: u32, act: Act, px: Option<(i32, i32)>) -> bool {
     let Some(v) = shown() else {
         return false;
     };
@@ -511,6 +574,200 @@ fn touch(p: Pointer, act: Act, px: Option<(i32, i32)>) -> bool {
         ));
         true
     })
+}
+
+/// Which button a mouse button message is about, as `pointer` numbers them.
+fn button(msg: u32) -> u32 {
+    match msg {
+        WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => 3,
+        _ => 1,
+    }
+}
+
+/// Whether Caps Lock is on, as of the last key message this thread took.
+fn caps_lock() -> bool {
+    // SAFETY: reads this thread's key state.
+    unsafe { GetKeyState(VK_CAPITAL.0.into()) & 1 != 0 }
+}
+
+/// The mouse did `act` with `button` at client pixel `px`. Returns true if it was sent.
+fn mouse(act: Act, button: u32, px: (i32, i32)) -> bool {
+    let Some(v) = shown() else {
+        return false;
+    };
+    STATE.with_borrow_mut(|s| {
+        let Some(s) = s else { return false };
+        let clicks = if act == Act::Down {
+            // SAFETY: reads the time of the message being handled and the user's settings.
+            let (time, ms, w, h) = unsafe {
+                (
+                    GetMessageTime() as u32,
+                    GetDoubleClickTime(),
+                    GetSystemMetrics(SM_CXDOUBLECLK),
+                    GetSystemMetrics(SM_CYDOUBLECLK),
+                )
+            };
+            s.clicks.press(button, px, time, ms, (w / 2, h / 2))
+        } else {
+            1
+        };
+        let at = normalize(v.rect, px.0, px.1);
+        let modifiers = s.keyboard.modifiers(caps_lock());
+        let Some(p) = s
+            .contacts
+            .mouse(v.generation, act, button, clicks, at, modifiers)
+        else {
+            return false;
+        };
+        (s.on_event)(Event::Input(
+            v.generation,
+            Box::new(ControlMessage::Pointer(p)),
+        ));
+        true
+    })
+}
+
+/// The mouse was taken away: its buttons end without a click.
+fn mouse_cancel() {
+    let Some(v) = shown() else { return };
+    STATE.with_borrow_mut(|s| {
+        let Some(s) = s else { return };
+        let modifiers = s.keyboard.modifiers(caps_lock());
+        for p in s.contacts.mouse_cancel(v.generation, modifiers) {
+            (s.on_event)(Event::Input(
+                v.generation,
+                Box::new(ControlMessage::Pointer(p)),
+            ));
+        }
+    });
+}
+
+/// Takes the keyboard for the sender while this window has the `focus` and shows the picture of
+/// a sender that takes keys; otherwise gives it back and releases what the sender was told is
+/// down. While taken, the Windows key and its combinations do nothing here ([RIDEV_NOHOTKEYS]);
+/// Alt+Tab, Ctrl+Alt+Del and the like still do.
+///
+/// [RIDEV_NOHOTKEYS]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice
+fn grab_keyboard(hwnd: HWND, focus: bool) {
+    let Some(v) = shown() else { return };
+    let want = focus && v.keys && v.rect != 0;
+    let had = STATE.with_borrow_mut(|s| {
+        s.as_mut()
+            .is_some_and(|s| std::mem::replace(&mut s.grabbed, want))
+    });
+    if had == want {
+        return;
+    }
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1, // generic desktop
+        usUsage: 6,     // keyboard
+        dwFlags: if want { RIDEV_NOHOTKEYS } else { RIDEV_REMOVE },
+        // Removing wants no window.
+        hwndTarget: if want { hwnd } else { HWND::default() },
+    };
+    // SAFETY: one complete device description, and our own window.
+    let r = unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) };
+    if let Err(e) = r {
+        log::warn!(
+            "keyboard not {}: {e}",
+            if want { "taken" } else { "given back" }
+        );
+    } else {
+        log::info!(
+            "keyboard {}",
+            if want {
+                "goes to the sender"
+            } else {
+                "back to Windows"
+            }
+        );
+    }
+    let told = STATE.with_borrow_mut(|s| s.as_mut().is_some_and(|s| s.keyboard.clear()));
+    if told {
+        emit(Event::Input(
+            v.generation,
+            Box::new(ControlMessage::InputReset),
+        ));
+    }
+}
+
+/// A key of this PC's keyboard, from WM_INPUT.
+fn raw_input(hwnd: HWND, lp: LPARAM) {
+    let Some(v) = shown() else { return };
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: the handle is the message's; `raw` is as large as `size` says.
+    let got = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lp.0 as *mut c_void),
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if got == u32::MAX || got == 0 || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
+    }
+    // SAFETY: the header says it is a keyboard's.
+    let key = unsafe { raw.data.keyboard };
+    let Some((usage, down)) = key_of(&key, |vk| {
+        // SAFETY: asks the keyboard layout about a virtual key.
+        unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC_EX) }
+    }) else {
+        return;
+    };
+    let held = STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().filter(|s| s.grabbed)?;
+        // The thread's key state follows only with the key's own message, after this one.
+        let caps = caps_lock() != (down && usage == keys::CAPS_LOCK);
+        if let Some(k) = s.keyboard.key(v.generation, usage, key.VKey, down, caps) {
+            (s.on_event)(Event::Input(v.generation, Box::new(ControlMessage::Key(k))));
+        }
+        Some(s.keyboard.any_sent())
+    });
+    if held == Some(true) {
+        // SAFETY: a timer on our own window; setting it again starts it over.
+        unsafe { SetTimer(Some(hwnd), KEYS_TIMER, KEYS_EVERY_MS, None) };
+    }
+}
+
+/// The HID usage of a raw key and whether it went down; None for a key that is not carried.
+/// `scan_of` gives a virtual key's scan code (E0 in the high byte), for programs that type
+/// without one.
+fn key_of(key: &RAWKEYBOARD, scan_of: impl Fn(u16) -> u32) -> Option<(u32, bool)> {
+    let flag = |f: u32| u32::from(key.Flags) & f != 0;
+    // Pause comes as a made-up sequence (E1), and 255 is a part of one.
+    if flag(RI_KEY_E1) || key.VKey == 0xFF {
+        return None;
+    }
+    let (scan, extended) = match key.MakeCode {
+        0 => {
+            let s = scan_of(key.VKey);
+            ((s & 0xFF) as u16, s >> 8 == 0xE0)
+        }
+        s => (s, flag(RI_KEY_E0)),
+    };
+    Some((keys::usage(scan, extended)?, !flag(RI_KEY_BREAK)))
+}
+
+/// Tells the sender of keys that went up while Windows had the keyboard.
+fn release_gone_keys(hwnd: HWND) {
+    let Some(v) = shown() else { return };
+    let held = STATE.with_borrow_mut(|s| {
+        let Some(s) = s else { return false };
+        // SAFETY: asks for a key's state; the high bit says it is down.
+        let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+        for k in s.keyboard.gone(caps_lock(), down) {
+            (s.on_event)(Event::Input(v.generation, Box::new(ControlMessage::Key(k))));
+        }
+        s.keyboard.any_sent()
+    });
+    if !held {
+        // SAFETY: our own window's timer.
+        let _ = unsafe { KillTimer(Some(hwnd), KEYS_TIMER) };
+    }
 }
 
 /// Whether the pointer is over the live video in our client area.
@@ -538,13 +795,14 @@ fn refresh_cursor(hwnd: HWND) {
     }
 }
 
-/// Wheel delta (120 per notch) -> `scroll` in video pixels with natural sign (§6.1): wheel
+/// Wheel delta (120 per notch) -> `pointerScroll` in video pixels with natural sign (§6.1): wheel
 /// forward (positive) moves content down, so +dy; wheel right (positive) moves content left, so -dx.
 fn scroll(horizontal: bool, delta: f64) {
     let Some(Shown {
         rect,
         size,
         generation,
+        ..
     }) = shown()
     else {
         return;
@@ -554,17 +812,14 @@ fn scroll(horizontal: bool, delta: f64) {
         return;
     }
     let px = delta / 120.0 * NOTCH_PX;
-    let msg = if horizontal {
-        ControlMessage::Scroll(Scroll {
-            dx: -px * (size & 0xFFFF_FFFF) as f64 / rw,
-            dy: 0.0,
-        })
+    let (dx, dy) = if horizontal {
+        (-px * (size & 0xFFFF_FFFF) as f64 / rw, 0.0)
     } else {
-        ControlMessage::Scroll(Scroll {
-            dx: 0.0,
-            dy: px * (size >> 32) as f64 / rh,
-        })
+        (0.0, px * (size >> 32) as f64 / rh)
     };
+    let modifiers =
+        STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.keyboard.modifiers(caps_lock())));
+    let msg = ControlMessage::PointerScroll(PointerScroll { dx, dy, modifiers });
     emit(Event::Input(generation, Box::new(msg)));
 }
 
@@ -709,7 +964,7 @@ fn pointer(hwnd: HWND, msg: u32, wp: WPARAM) -> bool {
     // How a contact ends when the pointer cannot be queried: by id alone, where it was last seen.
     let up = if cancelled { Act::Cancel } else { Act::Up };
     let end = |act| {
-        let touched = touch(Pointer::Touch(id), act, None);
+        let touched = touch(id, act, None);
         pen_event(id, act, None, None) || touched
     };
     // Capture loss: the pointer may be gone, so no query.
@@ -734,7 +989,7 @@ fn pointer(hwnd: HWND, msg: u32, wp: WPARAM) -> bool {
         if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
             // Nothing known but that it ended: end it where it was last seen.
             if msg == WM_POINTERUP {
-                touch(Pointer::Touch(id), up, None);
+                touch(id, up, None);
             }
             return true;
         }
@@ -743,7 +998,7 @@ fn pointer(hwnd: HWND, msg: u32, wp: WPARAM) -> bool {
             Some(Act::Down) if !info.pointerFlags.contains(POINTER_FLAG_PRIMARY) => {}
             Some(Act::Leave) | None => {}
             Some(a) => {
-                touch(Pointer::Touch(id), a, Some(client(&info)));
+                touch(id, a, Some(client(&info)));
             }
         }
         return true;
@@ -859,7 +1114,7 @@ mod tests {
             shown: Mutex::default(),
         };
         assert_eq!(normalize(ui.shown().rect, 10, 10), None, "no video yet");
-        ui.set_video((96, 0, 1728, 1080), Some((1920, 1200)), 7); // pillarboxed
+        ui.set_video((96, 0, 1728, 1080), Some((1920, 1200)), 7, true); // pillarboxed
         assert_eq!(ui.shown().generation, 7);
         let r = ui.shown().rect;
         assert_eq!(normalize(r, 96, 0), Some((0.0, 0.0, true)));
@@ -874,8 +1129,29 @@ mod tests {
             Some((0.0, 0.5, false)),
             "black bar clamps"
         );
-        ui.set_video((96, 0, 1728, 1080), None, 8);
+        ui.set_video((96, 0, 1728, 1080), None, 8, false);
         assert_eq!(normalize(ui.shown().rect, 500, 500), None);
+    }
+
+    #[test]
+    fn raw_keys_become_usages() {
+        let key = |make, flags: u32, vk| {
+            let k = RAWKEYBOARD {
+                MakeCode: make,
+                Flags: flags as u16,
+                VKey: vk,
+                ..Default::default()
+            };
+            // Without a scan code: Home, extended.
+            key_of(&k, |vk| if vk == 0x24 { 0xE047 } else { 0 })
+        };
+        assert_eq!(key(0x1E, 0, 0x41), Some((4, true)), "A");
+        assert_eq!(key(0x1E, RI_KEY_BREAK, 0x41), Some((4, false)));
+        assert_eq!(key(0x5B, RI_KEY_E0, 0x5B), Some((227, true)), "Windows key");
+        assert_eq!(key(0x2A, RI_KEY_E0, 0xFF), None, "a made-up shift");
+        assert_eq!(key(0x1D, RI_KEY_E1, 0x13), None, "Pause");
+        assert_eq!(key(0, 0, 0x24), Some((74, true)), "typed by a program");
+        assert_eq!(key(0, 0, 0x99), None);
     }
 
     #[test]
