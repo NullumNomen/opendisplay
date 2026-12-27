@@ -15,8 +15,8 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: Release tag (vX.Y.Z) whose existing GitHub release receives the Windows assets
-        required: true
+        description: Release tag (vX.Y.Z) whose existing GitHub release receives the Windows assets; empty for a test build
+        required: false
         type: string
   # Anything that changes what goes into the zips: the apps, the shared
   # protocol crates they link, the lockfile, the static CRT setting, the

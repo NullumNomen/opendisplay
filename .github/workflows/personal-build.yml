@@ -1,0 +1,112 @@
+name: Personal build
+
+# Only in this fork. Every push to develop builds the apps this fork's owner
+# uses, and keeps them as artifacts of the run: the Mac app, the iPad app as
+# an unsigned ipa, and the Windows apps. It publishes no release.
+on:
+  push:
+    branches: [develop]
+    paths-ignore:
+      - "**.md"
+      - "content/**"
+      - "public/**"
+      - "src/**"
+      - "Android/**"
+      - ".github/workflows/upstream-watch.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest push matters.
+concurrency:
+  group: personal-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The Xcode the builds in daily use were made with. A newer SDK changes how
+  # the iPad app fills the screen (UIRequiresFullScreen), so move on purpose.
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+
+jobs:
+  mac:
+    if: github.repository != 'peetzweg/opendisplay'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen && xcodegen generate
+      - name: Version
+        run: |
+          echo "VERSION=$(jq -r '."."' .release-please-manifest.json)" >> "$GITHUB_ENV"
+          echo "SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          xcodebuild build -project OpenSidecar.xcodeproj -scheme OpenSidecarMac \
+            -configuration Debug -derivedDataPath build/mac \
+            -destination 'platform=macOS,arch=arm64' \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+      # macOS ties Screen Recording and Accessibility to the signature. An ad
+      # hoc one names the exact binary, so every build would ask again; this
+      # requirement names the app instead.
+      - name: Sign and zip
+        run: |
+          app="build/mac/Build/Products/Debug/OpenDisplay Dev.app"
+          codesign --force --sign - \
+            --requirements '=designated => identifier "com.peetzweg.opensidecar.mac.debug"' \
+            --entitlements Mac/OpenSidecarMac.entitlements "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir dist
+          ditto -c -k --keepParent "$app" "dist/OpenDisplay-Mac-$SHORT.zip"
+      # After the zip: a test run puts its bundle into the app.
+      - name: Test
+        run: |
+          xcodebuild test -project OpenSidecar.xcodeproj -scheme OpenSidecarMac \
+            -derivedDataPath build/mac -destination 'platform=macOS,arch=arm64' \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+
+  ipad:
+    if: github.repository != 'peetzweg/opendisplay'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen && xcodegen generate
+      - name: Build
+        run: |
+          xcodebuild build -project OpenSidecar.xcodeproj -scheme OpenSidecariOS \
+            -configuration Release -derivedDataPath build/ios \
+            -destination 'generic/platform=iOS' \
+            MARKETING_VERSION="$(jq -r '."."' .release-please-manifest.json)" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      # Unsigned: LiveContainer, or whatever installs it, signs it.
+      - name: Package the ipa
+        run: |
+          mkdir -p dist/Payload
+          ditto build/ios/Build/Products/Release-iphoneos/OpenSidecariOS.app dist/Payload/OpenSidecariOS.app
+          cd dist && zip -qry "OpenDisplay-iPad-$(git rev-parse --short=7 HEAD).ipa" Payload
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/*.ipa
+          archive: false
+          if-no-files-found: error
+
+  # Without a tag this is that workflow's test build: it touches no release.
+  windows:
+    if: github.repository != 'peetzweg/opendisplay'
+    # Its release job, skipped here, asks for this, and GitHub refuses the
+    # whole run if the caller does not allow it.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/windows-release.yml
