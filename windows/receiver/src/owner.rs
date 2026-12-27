@@ -23,6 +23,7 @@ use opendisplay_proto::control::{
     ControlMessage, CursorImg, Hello, Pencil, PencilPhase, Ping, Pointer, Proximity, Scroll, Touch,
     TouchPhase, UpdateRequired,
 };
+use opendisplay_proto::video::Codec;
 use opendisplay_proto::{encode_frame, version};
 use opendisplay_session::Now;
 use opendisplay_session::receiver::{
@@ -135,6 +136,9 @@ pub enum Work {
 pub struct Frame {
     pub generation: u64,
     /// Annex B, 4-byte start codes, owned: moved here from the session without a copy.
+    pub codec: Codec,
+    /// The announced stream size, (0, 0) without a `streamConfig`.
+    pub size: (u32, u32),
     pub annexb: Vec<u8>,
     pub is_idr: bool,
     /// How many times the picture had been lost (or the decoder reset) when this frame was
@@ -164,6 +168,9 @@ pub struct Shared {
     /// Set by the render thread: video decodes in software, so `hello` announces a lower
     /// ceiling ([`crate::path::ceiling`]). A change comes with [`Cmd::Rehello`].
     pub software_decode: AtomicBool,
+    /// Set by the render thread: the largest HEVC stream (landscape) `hello` offers to decode, or
+    /// None for H.264 only. A change comes with [`Cmd::Rehello`].
+    pub hevc: Mutex<Option<(u32, u32)>>,
     /// The live sender takes this PC's keys (its `welcome` said so), so the window may keep the
     /// Windows key from Windows.
     pub takes_keys: AtomicBool,
@@ -272,6 +279,8 @@ pub fn spawn(
         epoch: 0,
         gap: false,
         reset: false,
+        stream_size: (0, 0),
+        hevc_offered: false,
         locked: cfg.locked,
         halted: false,
         stroke: None,
@@ -352,6 +361,10 @@ struct State {
     gap: bool,
     /// The next frame starts on a fresh decoder ([`Frame::reset`]).
     reset: bool,
+    /// From the last `streamConfig` of the live connection.
+    stream_size: (u32, u32),
+    /// A `hello` of this run offered HEVC.
+    hevc_offered: bool,
     locked: bool,
     /// The live connection gets no video, input or keyframe requests ([`Cmd::Halt`]).
     halted: bool,
@@ -522,10 +535,13 @@ impl State {
     /// The app's current `hello` with our `cursorPort`.
     fn hello(&mut self) -> Hello {
         let udp = self.conn.as_ref().is_none_or(|c| c.udp);
-        Hello {
+        let hello = Hello {
             cursor_port: self.cursor_port.filter(|_| udp).map(u32::from),
             ..(self.hooks.hello)()
-        }
+        };
+        let caps = hello.video_caps.iter().flatten();
+        self.hevc_offered |= caps.into_iter().any(|c| c.codec == Codec::Hevc.token());
+        hello
     }
 
     fn post(&self, w: Work) {
@@ -542,6 +558,7 @@ impl State {
         self.shared.cursor.clear();
         self.shared.takes_keys.store(false, Ordering::Release);
         self.mouse = Mouse::default();
+        self.stream_size = (0, 0);
         // The overlay and `stats` describe this sender only, never the last one's numbers.
         *self.shared.link.lock().unwrap() = Link::default();
         self.post(Work::Session {
@@ -808,9 +825,16 @@ impl State {
                         s.height,
                         s.frames_per_second
                     );
-                    // We never offer anything else in videoCaps (§6.4), so this is a sender bug;
-                    // without streamConfig the stream is H.264.
-                    if s.codec != "h264" {
+                    self.stream_size = (s.width, s.height);
+                    // Without streamConfig the stream is H.264. Anything we never offered in
+                    // videoCaps (§6.4) is a sender bug; HEVC offered once may still be announced
+                    // by a sender that has not read yet that it no longer is.
+                    let known = match Codec::from_token(&s.codec) {
+                        Some(Codec::H264) => true,
+                        Some(Codec::Hevc) => self.hevc_offered,
+                        None => false,
+                    };
+                    if !known {
                         self.halt(format!(
                             "The sender streams {}, which this receiver cannot decode.",
                             s.codec
@@ -860,6 +884,8 @@ impl State {
         self.shared.queued.fetch_add(1, Ordering::AcqRel);
         let f = Frame {
             generation: self.generation,
+            codec: v.codec,
+            size: self.stream_size,
             annexb: v.annexb,
             is_idr: v.is_idr,
             epoch: self.epoch,

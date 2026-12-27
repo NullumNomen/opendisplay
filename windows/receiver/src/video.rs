@@ -9,6 +9,7 @@ use crate::present::{Presenter, Status};
 use crate::stats;
 use crate::window::{self, Event, Ui};
 use opendisplay_proto::control::CursorImg;
+use opendisplay_proto::video::Codec;
 use std::fmt::Write;
 use std::io;
 use std::net::IpAddr;
@@ -37,6 +38,10 @@ const STUCK_AFTER: Duration = Duration::from_secs(3);
 /// Access units decoded in a row without a picture after which the decoder counts as broken.
 /// Far above what a decoder holds back for reordering (at most 16 reference frames in H.264).
 const NO_PICTURE_AFTER: u32 = 64;
+/// HEVC pictures in a row that come out only after a later access unit went in, after which the
+/// decoder counts as unfit for a live picture: each is shown a frame or more late, and the last
+/// one before the screen rests not at all. H.264 has a decoder that is known not to do this.
+const LATE_AFTER: u32 = 30;
 
 #[derive(Default)]
 pub struct Stats {
@@ -87,6 +92,9 @@ pub struct Pipeline {
     software: bool,
     /// The decoder path, for the log.
     label: String,
+    /// The announced codec and size of the stream.
+    codec: Codec,
+    announced: (u32, u32),
     decoder: Option<Decoder>,
     /// Decoders created so far; a new one means a new surface pool.
     pub builds: u64,
@@ -98,6 +106,8 @@ pub struct Pipeline {
     decode_failures: u32,
     /// Access units decoded since the last picture came out.
     no_picture: u32,
+    /// HEVC pictures in a row that came out late ([`LATE_AFTER`]).
+    late: u32,
     /// Given up on this stream; nothing decodes until [`Pipeline::reset`].
     failed: bool,
     pub stats: Stats,
@@ -117,11 +127,14 @@ impl Pipeline {
             gpu,
             software,
             label,
+            codec: Codec::default(),
+            announced: (0, 0),
             decoder: None,
             builds: 0,
             await_idr: true,
             decode_failures: 0,
             no_picture: 0,
+            late: 0,
             failed: false,
             stats,
         }
@@ -144,20 +157,36 @@ impl Pipeline {
         s.dec_us.clear();
         s.present_us.clear();
         s.e2e_ms.clear();
-        self.decoder = None;
-        self.await_idr = true;
-        self.decode_failures = 0;
-        self.no_picture = 0;
-        self.failed = false;
+        self.start_over();
     }
 
     /// Decode on another path from the next IDR on; the stream's counters carry on.
     pub fn switch(&mut self, gpu: Gpu, software: bool, label: String) {
-        self.decoder = None;
+        self.start_over();
         (self.gpu, self.software, self.label) = (gpu, software, label);
+    }
+
+    /// The access units from here on are of a stream announced as `codec` and `size`.
+    pub fn stream(&mut self, codec: Codec, size: (u32, u32)) {
+        self.announced = size;
+        if codec != self.codec {
+            log::info!("the stream is {} now", codec.token());
+            self.start_over();
+            self.codec = codec;
+        }
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// Nothing is decoding yet, and nothing has failed.
+    fn start_over(&mut self) {
+        self.decoder = None;
         self.await_idr = true;
         self.decode_failures = 0;
         self.no_picture = 0;
+        self.late = 0;
         self.failed = false;
     }
 
@@ -184,10 +213,11 @@ impl Pipeline {
         }
         if self.decoder.is_none() {
             let t = Instant::now();
-            match Decoder::new(&self.gpu, self.software) {
+            match Decoder::new(&self.gpu, self.software, self.codec, self.announced) {
                 Ok(d) => {
                     log::info!(
-                        "decoder created in {:.1} ms: {}",
+                        "{} decoder created in {:.1} ms: {}",
+                        self.codec.token(),
                         t.elapsed().as_secs_f64() * 1000.0,
                         self.label
                     );
@@ -196,7 +226,8 @@ impl Pipeline {
                 }
                 Err(e) => {
                     self.stats.errors += 1;
-                    return self.give_up(format!("the H.264 decoder could not be set up ({e})"));
+                    let codec = self.codec.token();
+                    return self.give_up(format!("the {codec} decoder could not be set up ({e})"));
                 }
             }
         }
@@ -236,6 +267,14 @@ impl Pipeline {
             if f.size() != self.stats.size {
                 self.stats.size = f.size();
                 log::info!("decoding {}x{}", f.size().0, f.size().1);
+            }
+            let late = self.codec == Codec::Hevc && f.lag() > 0;
+            self.late = if late { self.late + 1 } else { 0 };
+            if self.late >= LATE_AFTER {
+                return self.give_up(format!(
+                    "the decoder holds pictures back for {} frames",
+                    f.lag()
+                ));
             }
         }
         Outcome::Decoded(out)
@@ -301,7 +340,7 @@ impl Pipeline {
             link.kf,
             link.skipped + s.skipped
         );
-        let _ = write!(out, "\n{}", self.label);
+        let _ = write!(out, "\n{}, {}", self.codec.token(), self.label);
     }
 
     /// One summary line and the `stats` message (the link's fields are the owner's to fill in);
@@ -326,7 +365,8 @@ impl Pipeline {
         };
         let ms = |v: &mut Vec<f32>, p| percentile(v, p).map_or("-".into(), |x| format!("{x:.1}ms"));
         let line = format!(
-            "{}x{} in {} out {} skipped {} rebuilds {} errors {} stale {} | fps {:.1} {:.1} Mbit/s | net50 {} | dec50 {} dec95 {} | ph50 {} ph95 {} | e2e50 {} e2e95 {}",
+            "{} {}x{} in {} out {} skipped {} rebuilds {} errors {} stale {} | fps {:.1} {:.1} Mbit/s | net50 {} | dec50 {} dec95 {} | ph50 {} ph95 {} | e2e50 {} e2e95 {}",
+            self.codec.token(),
             s.size.0,
             s.size.1,
             s.frames_in,
@@ -357,10 +397,11 @@ impl Pipeline {
 /// Opens the window and starts the decode+present thread, and returns once that thread can show
 /// pictures, so nothing is advertised before video works. Window events only post [`Cmd`]s to
 /// the session owner; nothing here writes to a socket. `decoder` is the diagnostic setting
-/// ([`path::forced`]).
+/// ([`path::forced`]); `hevc` false offers H.264 only.
 pub fn spawn(
     name: String,
     decoder: Option<String>,
+    hevc: bool,
     cmd: UnboundedSender<Cmd>,
     shared: Arc<Shared>,
     work: Receiver<Work>,
@@ -388,7 +429,7 @@ pub fn spawn(
                     &cmd,
                     &u,
                     &name,
-                    decoder.as_deref(),
+                    (decoder.as_deref(), hevc),
                     &mut ready,
                 )
             })) {
@@ -464,7 +505,7 @@ fn open(
         let gpu = Gpu::new(runtime, adapter)
             .map_err(|e| format!("no Direct3D 11 device ({e})"))
             .and_then(|g| {
-                Decoder::new(&g, path == Path::Software)
+                Decoder::new(&g, path == Path::Software, Codec::H264, (0, 0))
                     .map(|_| g)
                     .map_err(|e| format!("the H.264 decoder could not be set up ({e})"))
             });
@@ -499,6 +540,24 @@ fn open(
     Err(format!("no way to decode works here: {why}"))
 }
 
+/// What `hello` may offer for HEVC on this path ([`Shared::hevc`]): what the GPU decodes, if it
+/// and Windows can, and nothing in software.
+fn hevc_offer(path: Path, gpu: &Gpu) -> Option<(u32, u32)> {
+    if path == Path::Software {
+        return None;
+    }
+    match mf::hevc_limit(gpu) {
+        Ok((w, h)) => {
+            log::info!("HEVC: offered up to {w}x{h}");
+            Some((w, h))
+        }
+        Err(e) => {
+            log::info!("HEVC: not offered, H.264 it is ({e})");
+            None
+        }
+    }
+}
+
 /// Shows the idle screen on a new presenter, waiting a bounded time for the swap chain to take
 /// it: a swap chain that never takes a frame would otherwise pass for one that works.
 fn splash(p: &mut Presenter) -> Result<(), String> {
@@ -527,7 +586,8 @@ fn run(
     cmd: &UnboundedSender<Cmd>,
     ui: &Ui,
     name: &str,
-    decoder: Option<&str>,
+    // `hevc` is cleared for good once the HEVC decoder failed on a stream.
+    (decoder, mut hevc): (Option<&str>, bool),
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
     // First in, last out: COM and Media Foundation outlive everything below.
@@ -542,6 +602,7 @@ fn run(
     let (path, gpu, mut presenter) = open(&runtime, &mut paths, &adapters, &mut None, ui, name)?;
     let software = path == Path::Software;
     shared.software_decode.store(software, Ordering::Release);
+    *shared.hevc.lock().unwrap() = hevc.then(|| hevc_offer(path, &gpu)).flatten();
     let mut pl = Pipeline::new(gpu, software, describe(path, &adapters));
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
@@ -622,6 +683,7 @@ fn run(
                 if f.generation != generation {
                     continue;
                 }
+                pl.stream(f.codec, f.size);
                 if f.reset {
                     pl.reset_decoder();
                     pending = None;
@@ -641,6 +703,15 @@ fn run(
                     Outcome::Decoded(None) => {}
                     _ if pl.gpu.removed().is_some() => return Err(fatal(&pl, "decoding", &"")),
                     Outcome::Lost => drop(cmd.send(Cmd::DecodeLost(generation))),
+                    // The path is fine for H.264: ask for that. The last picture stays up until
+                    // the sender has changed over.
+                    Outcome::Failed(why) if pl.codec() == Codec::Hevc => {
+                        if std::mem::take(&mut hevc) {
+                            log::warn!("HEVC is not offered any more: {why}");
+                            *shared.hevc.lock().unwrap() = None;
+                            let _ = cmd.send(Cmd::Rehello);
+                        }
+                    }
                     // The next path takes over from the next IDR, or none is left.
                     Outcome::Failed(why) => {
                         (pending, shown, dirty) = (None, None, true);
@@ -658,16 +729,22 @@ fn run(
                                 }
                                 ui.set_video(presenter.video_rect, None, generation, false);
                                 let software = path == Path::Software;
+                                let offer = hevc.then(|| hevc_offer(path, &gpu)).flatten();
                                 pl.switch(gpu, software, describe(path, &adapters));
-                                if shared.software_decode.swap(software, Ordering::AcqRel)
-                                    != software
-                                {
+                                let was =
+                                    std::mem::replace(&mut *shared.hevc.lock().unwrap(), offer);
+                                let to_software =
+                                    shared.software_decode.swap(software, Ordering::AcqRel)
+                                        != software;
+                                if to_software {
                                     let max = path::SOFTWARE_MAX;
                                     log::info!(
                                         "software decode: asking for at most {}x{}",
                                         max.0,
                                         max.1
                                     );
+                                }
+                                if to_software || was != offer {
                                     let _ = cmd.send(Cmd::Rehello);
                                 }
                                 let _ = cmd.send(Cmd::DecodeLost(generation));

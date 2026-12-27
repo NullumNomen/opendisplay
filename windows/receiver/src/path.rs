@@ -1,7 +1,9 @@
 //! Which decoder path plays the stream, in what order the paths are tried, and what the receiver
 //! may announce for each. Portable: the Win32 side (`mf`, `video`) builds what this picks.
 
-/// Where H.264 is decoded.
+use crate::config::Config;
+
+/// Where the stream is decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
     /// The Media Foundation decoder on the GPU of the i-th candidate adapter (the adapter driving
@@ -26,6 +28,17 @@ pub fn ceiling(software: bool, configured: (u32, u32)) -> (u32, u32) {
         )
     } else {
         configured
+    }
+}
+
+/// The largest HEVC stream to offer: what the GPU decodes. The configured limit is about H.264
+/// and starts at that codec's own; only one set lower limits HEVC too.
+pub fn hevc_ceiling(gpu: (u32, u32), configured: (u32, u32)) -> (u32, u32) {
+    let default = Config::default();
+    if configured.0 < default.max_encode_wide || configured.1 < default.max_encode_high {
+        (gpu.0.min(configured.0), gpu.1.min(configured.1))
+    } else {
+        gpu
     }
 }
 
@@ -131,6 +144,13 @@ mod tests {
         assert_eq!(forced(Some("Software"), &names), Ok(Some(Path::Software)));
         assert_eq!(forced(Some("intel"), &names), Ok(Some(Path::Hardware(1))));
         assert!(forced(Some("radeon"), &names).is_err());
+    }
+
+    #[test]
+    fn hevc_is_limited_by_a_lower_setting_only() {
+        assert_eq!(hevc_ceiling((8192, 4320), (4096, 2304)), (8192, 4320));
+        assert_eq!(hevc_ceiling((8192, 4320), (2560, 1440)), (2560, 1440));
+        assert_eq!(hevc_ceiling((4096, 2304), (3840, 4000)), (3840, 2304));
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn start_with(cursor_udp: bool, locked: bool) -> Rx {
     let adverts = Arc::new(Mutex::new(Vec::new()));
     let (a, b) = (alerts.clone(), adverts.clone());
     let hooks = Hooks {
-        hello: Box::new(|| net::hello("test-id", (2560, 1440, 1.5), 144, (4096, 2304), 0)),
+        hello: Box::new(|| net::hello("test-id", (2560, 1440, 1.5), 144, (4096, 2304), None, 0)),
         alert: Box::new(move |t| a.lock().unwrap().push(t)),
         advertise: Box::new(move |on| b.lock().unwrap().push(on)),
     };

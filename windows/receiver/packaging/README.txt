@@ -12,7 +12,9 @@ https://github.com/peetzweg/opendisplay/issues/new?template=windows-beta.yml
 
 Requirements: Windows 10 version 1703 or later, or Windows 11, and a graphics
 driver with Direct3D 11 (feature level 11.0). Windows N editions also need the
-Media Feature Pack.
+Media Feature Pack. For the faster HEVC stream the GPU must decode HEVC and
+"HEVC Video Extensions" from the Microsoft Store must be installed; without
+them the stream is H.264.
 
 Start it
 - Unzip this folder anywhere and run od-receiver.exe. There is no installer.

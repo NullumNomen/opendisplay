@@ -27,6 +27,8 @@ pub struct Config {
     /// For diagnosis only: `"software"`, or part of a graphics adapter's name to decode on that
     /// adapter alone (`path::forced`). null tries every adapter, then software.
     pub decoder: Option<String>,
+    /// Offer HEVC where the GPU and Windows can decode it. false keeps every stream H.264.
+    pub hevc: bool,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             max_encode_high: 2304,
             monitor: None,
             decoder: None,
+            hevc: true,
         }
     }
 }

@@ -678,3 +678,54 @@ fn old_receiver_gets_update_required_and_old_sender_is_flagged() {
         required: 3
     }));
 }
+
+/// The codec is what `streamConfig` says (§6.5): frames after a change are read in the new one,
+/// only from its keyframe on, on a fresh decoder. A new connection starts at H.264 again.
+#[test]
+fn the_announced_codec_decides_how_video_is_read() {
+    use opendisplay_proto::video::Codec;
+    let mut h = Harness::new(hello());
+    h.connect();
+    let now = h.rx_now();
+    let mut take = |payload: &[u8]| {
+        h.rx.handle(now, ReceiverEvent::Bytes(&encode_frame(payload)))
+    };
+    assert!(matches!(&take(&idr(SPS_320X180))[..],
+        [ReceiverAction::Video(v)] if v.codec == Codec::H264 && v.is_idr));
+
+    let config = |codec: &str| {
+        format!(
+            r#"{{"type":"streamConfig","codec":"{codec}","width":320,"height":180,"framesPerSecond":60}}"#
+        )
+        .into_bytes()
+    };
+    assert!(matches!(
+        &take(&config("h264"))[..],
+        [ReceiverAction::StreamConfig(_)]
+    ));
+    assert!(matches!(
+        &take(&config("hevc"))[..],
+        [
+            ReceiverAction::StreamConfig(_),
+            ReceiverAction::ResetDecoder
+        ]
+    ));
+    let nal = |t: u8| [0, 0, 0, 1, t << 1, 1, 0x80];
+    assert!(
+        !take(&nal(1))
+            .iter()
+            .any(|a| matches!(a, ReceiverAction::Video(_))),
+        "no keyframe yet"
+    );
+    let key = [nal(32), nal(33), nal(34), nal(19)].concat();
+    assert!(matches!(&take(&key)[..],
+        [ReceiverAction::Video(v)] if v.codec == Codec::Hevc && v.is_idr && v.sps.is_none()));
+    assert!(matches!(&take(&nal(1))[..],
+        [ReceiverAction::Video(v)] if v.codec == Codec::Hevc && !v.is_idr));
+
+    h.rx.handle(now, ReceiverEvent::Disconnected);
+    h.rx.handle(now, ReceiverEvent::Connected);
+    let r =
+        h.rx.handle(now, ReceiverEvent::Bytes(&encode_frame(&idr(SPS_320X180))));
+    assert!(matches!(&r[..], [ReceiverAction::Video(v)] if v.codec == Codec::H264));
+}

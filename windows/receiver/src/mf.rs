@@ -1,8 +1,10 @@
 //! FFI/COM layer for decoding: D3D11 devices and the Microsoft H.264 decoder MFT, either with
-//! DXVA output that stays on the GPU (zero-copy) or in software with an upload. All
-//! decode-related `unsafe` lives in this file.
+//! DXVA output that stays on the GPU (zero-copy) or in software with an upload, and the HEVC
+//! decoder Windows has if its HEVC extension is installed, on the GPU only. All decode-related
+//! `unsafe` lives in this file.
 
 use crate::nv12::{self, Nv12};
+use opendisplay_proto::video::Codec;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -20,12 +22,20 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::core::{BOOL, Error, GUID, Interface, Result};
 
 /// CLSID_CMSH264DecoderMFT (msmpeg2vdec.dll); not exported by the windows crate.
 const CLSID_MSH264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
+/// Output surfaces the HEVC decoder is asked for beyond its reference pictures: one on screen,
+/// one waiting for the swap chain, one being written, and one to spare.
+const HEVC_SURFACES: u32 = 4;
+
+/// Stream sizes to ask a GPU about, largest first.
+const HEVC_SIZES: [(u32, u32); 4] = [(8192, 4320), (5120, 2880), (4096, 2304), (3840, 2160)];
 
 /// COM (MTA) and Media Foundation on the calling thread, shut down again when dropped. Each
 /// [CoInitializeEx] and [MFStartup] must be balanced on the thread that made it, so this is not
@@ -225,10 +235,16 @@ pub struct Frame {
     /// Visible size from the SPS cropping window.
     width: u32,
     height: u32,
+    /// How many access units the decoder had been given after this picture's when it came out.
+    lag: u32,
     _sample: Option<IMFSample>,
 }
 
 impl Frame {
+    pub fn lag(&self) -> u32 {
+        self.lag
+    }
+
     /// Visible size, px.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -445,12 +461,83 @@ impl Drop for Locked {
     }
 }
 
-/// The Microsoft H.264 decoder MFT in low-latency mode. In hardware (a [`Gpu`] with a device
+/// The largest HEVC stream `gpu` decodes, or why there is none to offer: the GPU must have a
+/// Main profile decoder, and Windows its HEVC extension. Without the first check the extension
+/// would decode on the CPU.
+pub fn hevc_limit(gpu: &Gpu) -> Result<(u32, u32)> {
+    // SAFETY: queries on our own device with local descriptors.
+    let size = unsafe {
+        let video: ID3D11VideoDevice = gpu.device.cast()?;
+        let profile = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+        if !video
+            .CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12)
+            .is_ok_and(BOOL::as_bool)
+        {
+            return Err(Error::new(E_FAIL, "the GPU has no HEVC decoder"));
+        }
+        HEVC_SIZES.into_iter().find(|&(w, h)| {
+            let desc = D3D11_VIDEO_DECODER_DESC {
+                Guid: profile,
+                SampleWidth: w,
+                SampleHeight: h,
+                OutputFormat: DXGI_FORMAT_NV12,
+            };
+            video.GetVideoDecoderConfigCount(&desc).is_ok_and(|n| n > 0)
+        })
+    }
+    .ok_or_else(|| Error::new(E_FAIL, "the GPU's HEVC decoder is too small"))?;
+    Decoder::new(gpu, false, Codec::Hevc, size)?;
+    Ok(size)
+}
+
+/// Windows' HEVC decoder. It has no fixed class to create, unlike the H.264 one: it comes with
+/// the HEVC Video Extensions package and is found by enumeration ([H.265 decoder]).
+///
+/// [H.265 decoder]: https://learn.microsoft.com/en-us/windows/win32/medfound/h-265---hevc-video-decoder
+fn hevc_decoder() -> Result<(IMFTransform, IMFActivate)> {
+    let kind = |subtype| MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
+    let (input, output) = (kind(MFVideoFormat_HEVC), kind(MFVideoFormat_NV12));
+    let (mut list, mut n) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0);
+    // SAFETY: on success `list` is `n` owned pointers in one CoTaskMem allocation; each is moved
+    // out once, then the allocation is freed.
+    let found: Vec<IMFActivate> = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &mut list,
+            &mut n,
+        )?;
+        let found = (0..n as usize).filter_map(|i| list.add(i).read()).collect();
+        CoTaskMemFree(Some(list as *const c_void));
+        found
+    };
+    let mut last = Error::new(
+        E_FAIL,
+        "Windows has no HEVC decoder; install \"HEVC Video Extensions\" from the Microsoft Store",
+    );
+    for a in found {
+        // SAFETY: activating an object of ours.
+        match unsafe { a.ActivateObject::<IMFTransform>() } {
+            Ok(mft) => return Ok((mft, a)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// The Microsoft H.264 decoder MFT, or Windows' HEVC one, in low-latency mode. In hardware (a [`Gpu`] with a device
 /// manager) it writes D3D11 surfaces that the presenter samples in place, or copies first where
 /// the driver does not let a shader read them. In software it writes system memory, which is
 /// uploaded to the presenting device.
 pub struct Decoder {
     mft: IMFTransform,
+    /// What the HEVC decoder was activated with; shut down with it.
+    activate: Option<IMFActivate>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     software: bool,
@@ -468,44 +555,27 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder on `gpu` (hardware), or one on the CPU whose pictures go to `gpu` (software).
-    pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
+    /// A decoder on `gpu` (hardware), or one on the CPU whose pictures go to `gpu` (software;
+    /// H.264 only). `size` is the announced stream size, which only the HEVC decoder is told.
+    pub fn new(gpu: &Gpu, software: bool, codec: Codec, size: (u32, u32)) -> Result<Self> {
+        let hevc = codec == Codec::Hevc;
+        if hevc && software {
+            return Err(Error::new(E_FAIL, "HEVC is decoded on a GPU only"));
+        }
         // SAFETY: COM calls on a freshly created MFT; the manager pointer outlives the MFT's use
         // because Gpu outlives every Decoder (the decode thread owns both).
         unsafe {
-            let mft: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)?;
-            let attrs = mft.GetAttributes()?;
-            let manager = if software {
-                None
+            let (mft, activate): (IMFTransform, _) = if hevc {
+                let (mft, activate) = hevc_decoder()?;
+                (mft, Some(activate))
             } else {
-                let m = gpu.manager.as_ref().ok_or_else(|| {
-                    Error::new(E_FAIL, "the graphics device has no video decode support")
-                })?;
-                if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                    return Err(Error::new(E_FAIL, "H.264 decoder MFT is not D3D11-aware"));
-                }
-                Some(m)
+                let mft = CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)?;
+                (mft, None)
             };
-            attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
-            if let Some(m) = manager {
-                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize)?;
-            }
-
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            mft.SetInputType(0, &input, 0)?;
-            if !software {
-                // Ask for surfaces the presenter's shader can sample; checked on the first picture.
-                mft.GetOutputStreamAttributes(0)?.SetUINT32(
-                    &MF_SA_D3D11_BINDFLAGS,
-                    (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                )?;
-            }
-
+            // From here on dropped as a whole, so that a failure below shuts the decoder down.
             let mut d = Self {
-                mft,
+                mft: mft.clone(),
+                activate,
                 device: gpu.device.clone(),
                 context: gpu.context.clone(),
                 software,
@@ -518,6 +588,50 @@ impl Decoder {
                 surface: None,
                 time: 0,
             };
+            let attrs = mft.GetAttributes()?;
+            let manager = if software {
+                None
+            } else {
+                let m = gpu.manager.as_ref().ok_or_else(|| {
+                    Error::new(E_FAIL, "the graphics device has no video decode support")
+                })?;
+                if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                    return Err(Error::new(E_FAIL, "the decoder MFT is not D3D11-aware"));
+                }
+                Some(m)
+            };
+            attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+            if hevc {
+                // The presenter keeps surfaces while the decoder goes on.
+                for a in [
+                    &MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT,
+                    &MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
+                ] {
+                    attrs.SetUINT32(a, HEVC_SURFACES)?;
+                }
+            }
+            if let Some(m) = manager {
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize)?;
+            }
+
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            if hevc {
+                input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)?;
+                input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                input.SetUINT64(&MF_MT_FRAME_SIZE, (size.0 as u64) << 32 | size.1 as u64)?;
+            } else {
+                input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            }
+            mft.SetInputType(0, &input, 0)?;
+            if !software {
+                // Ask for surfaces the presenter's shader can sample; checked on the first picture.
+                mft.GetOutputStreamAttributes(0)?.SetUINT32(
+                    &MF_SA_D3D11_BINDFLAGS,
+                    (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                )?;
+            }
+
             d.set_output_type()?;
             d.mft
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -700,6 +814,8 @@ impl Decoder {
                 }
                 probe.is_ok()
             });
+            // Samples carry the number `input_sample` gave their access unit as their time.
+            let lag = sample.GetSampleTime().map_or(0, |t| self.time - t);
             // A copy no longer needs the decoder's sample: its surface may be reused at once.
             let (texture, index, sample) = if direct {
                 (texture, index, Some(sample))
@@ -719,6 +835,7 @@ impl Decoder {
                 index,
                 width: self.size.0,
                 height: self.size.1,
+                lag: lag.clamp(0, u32::MAX.into()) as u32,
                 _sample: sample,
             })
         }
@@ -762,6 +879,7 @@ impl Decoder {
                 index: 0,
                 width: w,
                 height: h,
+                lag: 0,
                 _sample: None,
             }))
         }
@@ -834,6 +952,9 @@ impl Drop for Decoder {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Some(a) = &self.activate {
+                let _ = a.ShutdownObject();
+            }
         }
     }
 }

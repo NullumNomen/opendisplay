@@ -626,7 +626,8 @@ desktop/quality policy, then reports the result with `streamConfig`.
 Every official receiver advertises H.264. A receiver with a hardware HEVC
 decoder also advertises HEVC: the Mac receiver up to 5120×2880 at 60 FPS, the
 iOS receiver up to its window's long side on either axis at 60 FPS, within any
-decode budget. HEVC is additive: a peer that ignores the new capability keeps
+decode budget, the Windows receiver up to what its GPU decodes at the display's
+rate. HEVC is additive: a peer that ignores the new capability keeps
 H.264.
 
 Codec choice is the sender's, with no user setting. The official sender picks

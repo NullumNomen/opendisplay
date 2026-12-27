@@ -118,6 +118,7 @@ fn run() -> Result<Option<String>, Box<dyn Error>> {
     let ui = video::spawn(
         name.clone(),
         cfg.decoder.clone(),
+        cfg.hevc,
         cmd,
         shared.clone(),
         work_rx,
@@ -129,7 +130,9 @@ fn run() -> Result<Option<String>, Box<dyn Error>> {
             let (id, shared) = (id.clone(), shared.clone());
             move || {
                 let software = shared.software_decode.load(Ordering::Acquire);
-                hello(&id, path::ceiling(software, max))
+                let hevc = *shared.hevc.lock().unwrap();
+                let hevc = hevc.map(|gpu| path::hevc_ceiling(gpu, max));
+                hello(&id, path::ceiling(software, max), hevc)
             }
         }),
         alert: Box::new(window::alert),
@@ -161,7 +164,11 @@ fn run() -> Result<Option<String>, Box<dyn Error>> {
 }
 
 /// The current `hello`; the session owner fills in `cursorPort`.
-fn hello(id: &str, max_encode: (u32, u32)) -> opendisplay_proto::control::Hello {
+fn hello(
+    id: &str,
+    max_encode: (u32, u32),
+    hevc: Option<(u32, u32)>,
+) -> opendisplay_proto::control::Hello {
     let m = monitor::current().unwrap_or_else(|e| {
         log::warn!("monitor query failed ({e}); announcing 1920x1080@60");
         MonitorInfo::FALLBACK
@@ -171,6 +178,7 @@ fn hello(id: &str, max_encode: (u32, u32)) -> opendisplay_proto::control::Hello 
         (m.width, m.height, m.scale),
         m.refresh_hz,
         max_encode,
+        hevc,
         0,
     )
 }

@@ -41,6 +41,31 @@ impl Telemetry {
     }
 }
 
+/// The codec of a stream, as `streamConfig` names it (§6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codec {
+    /// Also what a sender streams that sent no `streamConfig`.
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn from_token(token: &str) -> Option<Codec> {
+        [Codec::H264, Codec::Hevc]
+            .into_iter()
+            .find(|c| c.token() == token)
+    }
+
+    /// The name on the wire.
+    pub fn token(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+    }
+}
+
 /// H.264 NAL unit types this protocol cares about (`nal_unit_type`, 5 bits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NalType {
@@ -101,30 +126,53 @@ pub fn nal_units(annexb: &[u8]) -> impl Iterator<Item = &[u8]> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoFrame<'a> {
     pub telemetry: Telemetry,
+    pub codec: Codec,
     /// The Annex B access unit, starting at its first start code.
     pub annexb: &'a [u8],
+    /// HEVC only.
+    pub vps: Option<&'a [u8]>,
     pub sps: Option<&'a [u8]>,
     pub pps: Option<&'a [u8]>,
     pub is_idr: bool,
 }
 
 impl<'a> VideoFrame<'a> {
+    /// A frame of the implicit H.264 stream (§5).
     pub fn parse(payload: &'a [u8]) -> Result<VideoFrame<'a>, VideoFrameError> {
+        Self::parse_as(Codec::H264, payload)
+    }
+
+    /// A frame of a stream announced as `codec`: the codec comes from `streamConfig`, never from
+    /// the bitstream (§6.5).
+    pub fn parse_as(codec: Codec, payload: &'a [u8]) -> Result<VideoFrame<'a>, VideoFrameError> {
         let first = find_start_code(payload, 0).ok_or(VideoFrameError::NoStartCode)?;
         let telemetry = Telemetry::parse_lenient(&payload[..first]);
         let annexb = &payload[first..];
-        let (mut sps, mut pps, mut is_idr) = (None, None, false);
+        let (mut vps, mut sps, mut pps, mut is_idr) = (None, None, None, false);
         for nal in nal_units(annexb) {
-            match NalType::of(nal) {
-                Some(NalType::Sps) => sps = Some(nal),
-                Some(NalType::Pps) => pps = Some(nal),
-                Some(NalType::IdrSlice) => is_idr = true,
-                _ => {}
+            match codec {
+                Codec::H264 => match NalType::of(nal) {
+                    Some(NalType::Sps) => sps = Some(nal),
+                    Some(NalType::Pps) => pps = Some(nal),
+                    Some(NalType::IdrSlice) => is_idr = true,
+                    _ => {}
+                },
+                // `nal_unit_type` is bits 1 to 6 of a two-byte header (H.265 §7.3.1.2).
+                Codec::Hevc => match (nal[0] >> 1) & 0x3f {
+                    32 => vps = Some(nal),
+                    33 => sps = Some(nal),
+                    34 => pps = Some(nal),
+                    // IDR_W_RADL, IDR_N_LP and CRA: decoding can start at each.
+                    19..=21 => is_idr = true,
+                    _ => {}
+                },
             }
         }
         Ok(VideoFrame {
             telemetry,
+            codec,
             annexb,
+            vps,
             sps,
             pps,
             is_idr,
@@ -132,9 +180,12 @@ impl<'a> VideoFrame<'a> {
     }
 
     /// Video dimensions from the SPS, if this frame carries one (§5.2:
-    /// receivers MUST take dimensions from the SPS, never from `hello`).
+    /// receivers MUST take dimensions from the SPS, never from `hello`). None
+    /// for HEVC, whose SPS only the decoder reads.
     pub fn sps_info(&self) -> Option<Result<SpsInfo, VideoFrameError>> {
-        self.sps.map(SpsInfo::parse)
+        self.sps
+            .filter(|_| self.codec == Codec::H264)
+            .map(SpsInfo::parse)
     }
 }
 
@@ -151,9 +202,10 @@ pub fn encode_video_frame(telemetry: Option<&Telemetry>, annexb: &[u8]) -> Vec<u
     out
 }
 
-/// Tracks the active SPS/PPS to detect stream changes (§5.2).
+/// Tracks the active SPS/PPS (and VPS of HEVC) to detect stream changes (§5.2).
 #[derive(Debug, Default, Clone)]
 pub struct ParameterSetTracker {
+    vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
 }
@@ -185,11 +237,17 @@ impl ParameterSetTracker {
         let (Some(sps), Some(pps)) = (frame.sps, frame.pps) else {
             return ParameterSetChange::Unchanged;
         };
+        if frame.codec == Codec::Hevc && frame.vps.is_none() {
+            return ParameterSetChange::Unchanged;
+        }
         let had = self.has_parameters();
-        let same = self.sps.as_deref() == Some(sps) && self.pps.as_deref() == Some(pps);
+        let same = self.vps.as_deref() == frame.vps
+            && self.sps.as_deref() == Some(sps)
+            && self.pps.as_deref() == Some(pps);
         if same {
             return ParameterSetChange::Unchanged;
         }
+        self.vps = frame.vps.map(<[u8]>::to_vec);
         self.sps = Some(sps.to_vec());
         self.pps = Some(pps.to_vec());
         if had {
@@ -529,6 +587,27 @@ mod tests {
         0x67, 0x42, 0xc0, 0x0d, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00,
         0x40, 0x00, 0x00, 0x0f, 0x23, 0xc5, 0x0a, 0xa8,
     ];
+
+    #[test]
+    fn hevc_frames_are_read_as_announced() {
+        let nal = |t: u8, body: u8| [0, 0, 0, 1, t << 1, 1, body];
+        let idr = [nal(32, 1), nal(33, 2), nal(34, 3), nal(19, 4)].concat();
+        let f = VideoFrame::parse_as(Codec::Hevc, &idr).unwrap();
+        assert!(f.is_idr && f.vps.is_some() && f.sps.is_some() && f.pps.is_some());
+        assert_eq!(f.sps_info(), None, "not an H.264 SPS");
+        for (t, starts) in [(0, false), (1, false), (20, true), (21, true), (39, false)] {
+            let au = nal(t, 0);
+            let f = VideoFrame::parse_as(Codec::Hevc, &au).unwrap();
+            assert_eq!(f.is_idr, starts, "type {t}");
+        }
+
+        let mut t = ParameterSetTracker::default();
+        assert_eq!(t.observe(&f), ParameterSetChange::First);
+        assert_eq!(t.observe(&f), ParameterSetChange::Unchanged);
+        let other = [nal(32, 9), nal(33, 2), nal(34, 3), nal(19, 4)].concat();
+        let other = VideoFrame::parse_as(Codec::Hevc, &other).unwrap();
+        assert_eq!(t.observe(&other), ParameterSetChange::Changed, "new VPS");
+    }
 
     #[test]
     fn sps_dimensions_with_cropping_and_emulation_prevention() {

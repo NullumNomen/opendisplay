@@ -2,8 +2,9 @@
 //! The session itself is run by [`crate::owner`].
 
 use opendisplay_proto::control::{
-    ControlMessage, Hello, Panel, Pencil, PencilPhase, Touch, TouchPhase,
+    ControlMessage, Hello, Panel, Pencil, PencilPhase, Touch, TouchPhase, VideoCap,
 };
+use opendisplay_proto::video::Codec;
 use opendisplay_proto::{SERVICE_TYPE, version};
 use socket2::{Domain, Socket, Type};
 use std::io;
@@ -20,18 +21,25 @@ pub fn now_ms() -> f64 {
 }
 
 /// The `hello` this receiver sends (§6.1): the panel in its current orientation and the
-/// encode limit in that orientation too (§6.5, §6.7). `cursor_port` 0 means no UDP channel.
+/// encode limit in that orientation too (§6.5, §6.7). `hevc` is the largest HEVC stream to offer,
+/// up to the display's rate; without it `videoCaps` stays out, which means H.264 only.
+/// `cursor_port` 0 means no UDP channel.
 pub fn hello(
     id: &str,
     (width, height, scale): (u32, u32, f64),
     refresh_hz: u32,
     max_encode: (u32, u32),
+    hevc: Option<(u32, u32)>,
     cursor_port: u16,
 ) -> Hello {
-    let max = if height > width {
-        (max_encode.1, max_encode.0)
-    } else {
-        max_encode
+    let turned = |(w, h)| if height > width { (h, w) } else { (w, h) };
+    let max = turned(max_encode);
+    let cap = |codec: Codec, max: Option<(u32, u32)>| VideoCap {
+        codec: codec.token().into(),
+        max_width: max.map(|m| m.0),
+        max_height: max.map(|m| m.1),
+        max_frame_rate: max.map(|_| refresh_hz),
+        max_pixels_per_second: None,
     };
     Hello {
         // Deprecated in favor of `panel`; still sent for older senders (physical pixels).
@@ -50,6 +58,7 @@ pub fn hello(
         display_max_frame_rate: Some(refresh_hz),
         max_encode_wide: Some(max.0),
         max_encode_high: Some(max.1),
+        video_caps: hevc.map(|h| vec![cap(Codec::H264, None), cap(Codec::Hevc, Some(turned(h)))]),
         cursor_port: (cursor_port != 0).then_some(cursor_port.into()),
         ..Default::default()
     }
@@ -164,7 +173,7 @@ mod tests {
 
     #[test]
     fn hello_wire_shape() {
-        let h = hello("abc", (2560, 1440, 1.5), 144, (4096, 2304), 9001);
+        let h = hello("abc", (2560, 1440, 1.5), 144, (4096, 2304), None, 9001);
         let payload = ControlMessage::Hello(h.clone()).to_payload().unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&payload).unwrap(),
@@ -183,7 +192,7 @@ mod tests {
 
     #[test]
     fn hello_in_portrait_without_cursor_port() {
-        let h = hello("abc", (1440, 2560, 1.0), 60, (4096, 2304), 0);
+        let h = hello("abc", (1440, 2560, 1.0), 60, (4096, 2304), None, 0);
         assert_eq!(
             (h.max_encode_wide, h.max_encode_high),
             (Some(2304), Some(4096))

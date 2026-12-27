@@ -20,7 +20,9 @@ Win32/D3D11/Media Foundation, licensed GPL-3.0-only like the rest of the reposit
   `LOCALAPPDATA` (config, id, log) and give it its own `name`, `port` and `monitor`, plus
   firewall rules for that port and `port + 1`. A field tester ran two monitors this way on the
   original branch; it is not retested since.
-- H.264 only, at most 60 fps (the receiver sends no `videoCaps`). No windowed mode.
+- HEVC needs a GPU that decodes it and the "HEVC Video Extensions" package from the Microsoft
+  Store (some PCs come with it). Without either the receiver offers H.264 only, at most 60 fps.
+  HEVC has not run on real PCs yet. No windowed mode.
 - Trusted networks only. The protocol has no encryption and no authentication
   (PROTOCOL.md §1): anyone on the LAN who can reach the port can stream to the screen and
   receive its input. Open the firewall on private networks only.
@@ -47,6 +49,12 @@ Win32/D3D11/Media Foundation, licensed GPL-3.0-only like the rest of the reposit
   3. The same decoder in software, each picture uploaded to the first adapter. While on this
      path, `hello` announces at most 1920×1080. That limit is a conservative guess, not a
      measurement.
+
+  HEVC is an offer on top of the GPU paths, never a path of its own. It is offered in
+  `videoCaps` up to the size the GPU decodes and the display's rate, once a decoder could be
+  set up at the start. If that decoder later fails on a stream, or gives its pictures a frame or
+  more late (30 in a row; H.264 has no such decoder), the receiver withdraws the offer until it
+  restarts and the sender goes on in H.264. The log says `HEVC: offered up to ...` or why not.
 
   A path is left for the next one when it cannot be set up, or when frames keep failing to
   decode (three failures without a decoded P-frame in between). When no path is left, the
@@ -129,7 +137,8 @@ without a byte order mark.
   "maxEncodeWide": 4096,
   "maxEncodeHigh": 2304,
   "monitor": null,
-  "decoder": null
+  "decoder": null,
+  "hevc": true
 }
 ```
 
@@ -137,12 +146,14 @@ without a byte order mark.
 - `name` is the Bonjour name. `null` means the computer name.
 - `maxEncodeWide` / `maxEncodeHigh` is the largest stream announced in `hello` while decoding on
   a GPU (swapped for a portrait monitor). 4096×2304 is only measured on an RTX 3060; lower it
-  if a GPU cannot keep up.
+  if a GPU cannot keep up. Below the default it also limits HEVC, which otherwise goes up to
+  what the GPU decodes.
 - `monitor` is `null` for the primary monitor, an index from the `monitor N: ...` lines at the
   top of the log, or a device name such as `"\\\\.\\DISPLAY2"` (JSON for `\\.\DISPLAY2`). If it
   is not connected, the primary monitor is used.
 - `decoder` is for diagnosis: `"software"` forces the software path, and text from an adapter
   name in the log (for example `"intel"`) decodes on that adapter only. `null` tries every path.
+- `hevc`: `false` keeps every stream H.264.
 
 Missing keys take their defaults. Unknown keys (typos) are an error.
 

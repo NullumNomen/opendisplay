@@ -6,6 +6,7 @@
 
 use crate::owner::{self, Cmd, Shared, Work};
 use crate::video;
+use opendisplay_proto::video::Codec;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -33,6 +34,12 @@ pub struct Script {
     pub busy: AtomicU32,
     /// The next this many presents fail (`u32::MAX`: for good).
     pub failing: AtomicU32,
+    /// The GPU decodes HEVC.
+    pub hevc: AtomicBool,
+    /// Decoders fail every HEVC access unit.
+    pub hevc_broken: AtomicBool,
+    /// How many access units late pictures come out.
+    pub lag: AtomicU32,
     /// Cursor sprites the swap chain took.
     pub sprites: AtomicU32,
     /// The window has no client area: the swap chain cannot be resized to it.
@@ -68,6 +75,7 @@ static STARTING: Mutex<()> = Mutex::new(());
 
 pub mod mf {
     use super::{NEXT, Script};
+    use opendisplay_proto::video::Codec;
     use std::sync::Arc;
 
     pub struct Runtime(Arc<Script>);
@@ -102,25 +110,42 @@ pub mod mf {
         }
     }
 
-    pub struct Frame(pub(super) u32);
+    /// The number of its access unit, and how late it came out.
+    pub struct Frame(pub(super) u32, u32);
 
     impl Frame {
+        pub fn lag(&self) -> u32 {
+            self.1
+        }
+
         pub fn size(&self) -> (u32, u32) {
             (320, 180)
         }
     }
 
+    pub fn hevc_limit(gpu: &Gpu) -> Result<(u32, u32), String> {
+        let there = gpu.0.hevc.load(std::sync::atomic::Ordering::Acquire);
+        there.then_some((8192, 4320)).ok_or("no HEVC here".into())
+    }
+
     pub struct Decoder {
         script: Arc<Script>,
+        codec: Codec,
         taken: u32,
         /// Held back by a delayed decoder.
         held: Option<Frame>,
     }
 
     impl Decoder {
-        pub fn new(gpu: &Gpu, _software: bool) -> Result<Self, String> {
+        pub fn new(
+            gpu: &Gpu,
+            _software: bool,
+            codec: Codec,
+            _size: (u32, u32),
+        ) -> Result<Self, String> {
             Ok(Self {
                 script: gpu.0.clone(),
+                codec,
                 taken: 0,
                 held: None,
             })
@@ -132,7 +157,10 @@ pub mod mf {
             std::thread::sleep(std::time::Duration::from_millis(
                 s.decode_ms.load(Acquire).into(),
             ));
-            let picture = Frame(s.fed.fetch_add(1, AcqRel) + 1);
+            let picture = Frame(s.fed.fetch_add(1, AcqRel) + 1, s.lag.load(Acquire));
+            if self.codec == Codec::Hevc && s.hevc_broken.load(Acquire) {
+                return Err("no HEVC after all".into());
+            }
             self.taken = self.taken.saturating_add(1);
             let every = s.error_every.load(Acquire);
             if every > 0 && self.taken.is_multiple_of(every) {
@@ -320,7 +348,7 @@ pub fn render(script: Script) -> io::Result<Render> {
     let shared = Arc::new(Shared::default());
     let (cmd, cmds) = owner::channel();
     let (work, rx) = mpsc::channel();
-    video::spawn("test".into(), None, cmd, shared.clone(), rx)?;
+    video::spawn("test".into(), None, true, cmd, shared.clone(), rx)?;
     Ok(Render {
         script,
         shared,
@@ -355,6 +383,8 @@ impl Render {
     pub fn au(&self, is_idr: bool, epoch: u64) -> owner::Frame {
         owner::Frame {
             generation: self.shared.generation(),
+            codec: Codec::H264,
+            size: (0, 0),
             annexb: vec![0, 0, 0, 1, if is_idr { 0x65 } else { 0x41 }],
             is_idr,
             epoch,
@@ -663,6 +693,46 @@ fn frames_that_fail_after_each_keyframe_leave_the_path() {
     assert!(got.iter().any(|c| matches!(c, Cmd::Rehello)), "next path");
 }
 
+/// A HEVC decoder that fails on the stream, or that gives every picture late, does not end the
+/// video: HEVC is not offered any more, the path stays, and the H.264 stream that follows plays.
+#[test]
+fn hevc_that_does_not_work_gives_way_to_h264() {
+    for broken in [true, false] {
+        let mut r = render(Script {
+            hevc: AtomicBool::new(true),
+            hevc_broken: AtomicBool::new(broken),
+            lag: AtomicU32::new(if broken { 0 } else { 1 }),
+            ..Script::default()
+        })
+        .unwrap();
+        assert_eq!(*r.shared.hevc.lock().unwrap(), Some((8192, 4320)));
+        r.session(Some(LOCAL));
+        let hevc = |r: &Render, i: u32| {
+            r.post(Work::Frame(owner::Frame {
+                codec: Codec::Hevc,
+                size: (3840, 2160),
+                ..r.au(broken || i == 0, 0)
+            }))
+        };
+        for i in 0..40 {
+            hevc(&r, i);
+        }
+        let got = cmds(&mut r);
+        let hellos = got.iter().filter(|c| matches!(c, Cmd::Rehello)).count();
+        assert_eq!(hellos, 1, "broken {broken}");
+        assert!(!got.iter().any(|c| matches!(c, Cmd::Halt(..))));
+        assert_eq!(*r.shared.hevc.lock().unwrap(), None);
+        assert!(!r.shared.software_decode.load(Ordering::Acquire));
+
+        let before = r.script.pictures.lock().unwrap().len();
+        r.frame(true, 0);
+        r.frame(false, 0);
+        cmds(&mut r);
+        assert!(r.script.pictures.lock().unwrap().len() > before);
+        assert!(r.shared.hevc.lock().unwrap().is_none(), "stays off");
+    }
+}
+
 /// The session owner and the real render loop together, as the app runs them, with a sender
 /// connected over loopback.
 struct Live {
@@ -681,9 +751,13 @@ fn live(script: Script) -> Live {
     let shared = Arc::new(Shared::default());
     let (cmd, cmds) = owner::channel();
     let (work, rx) = mpsc::channel();
-    video::spawn("test".into(), None, cmd.clone(), shared.clone(), rx).unwrap();
+    video::spawn("test".into(), None, true, cmd.clone(), shared.clone(), rx).unwrap();
+    let offered = shared.clone();
     let hooks = owner::Hooks {
-        hello: Box::new(|| crate::net::hello("test", (1920, 1080, 1.0), 60, (1920, 1080), 0)),
+        hello: Box::new(move || {
+            let hevc = *offered.hevc.lock().unwrap();
+            crate::net::hello("test", (1920, 1080, 1.0), 60, (1920, 1080), hevc, 0)
+        }),
         alert: Box::new(|_| {}),
         advertise: Box::new(|_| {}),
     };
@@ -842,4 +916,48 @@ fn an_idr_that_fits_after_a_drop_in_the_same_read_is_still_followed_up() {
     let quiet = l.types(Duration::from_millis(2300));
     assert_eq!(l.shared.link().drops, 1, "the IDR fitted");
     assert!(quiet.contains(&"kf".into()), "recovery stalled: {quiet:?}");
+}
+
+/// Offered where the GPU can: the hello names both codecs with the display's rate, and the
+/// stream announced as HEVC is decoded as HEVC. Without it the hello is what it always was.
+#[test]
+fn hevc_is_offered_and_played_where_the_gpu_can() {
+    use std::io::{Read, Write};
+    let hello = |l: &mut Live| -> serde_json::Value {
+        let mut buf = [0; 4096];
+        loop {
+            if let Some(p) = l.frames.next_frame().unwrap() {
+                return serde_json::from_slice(&p).unwrap();
+            }
+            let n = l.sender.read(&mut buf).unwrap();
+            l.frames.push(&buf[..n]);
+        }
+    };
+    let mut without = live(Script::default());
+    assert!(hello(&mut without).get("videoCaps").is_none());
+
+    let mut l = live(Script {
+        hevc: AtomicBool::new(true),
+        ..Script::default()
+    });
+    assert_eq!(
+        hello(&mut l)["videoCaps"],
+        serde_json::json!([
+            {"codec": "h264"},
+            {"codec": "hevc", "maxWidth": 8192, "maxHeight": 4320, "maxFrameRate": 60}
+        ])
+    );
+    let config =
+        br#"{"type":"streamConfig","codec":"hevc","width":320,"height":180,"framesPerSecond":60}"#;
+    l.sender
+        .write_all(&opendisplay_proto::encode_frame(config))
+        .unwrap();
+    let nal = |t: u8| [0, 0, 0, 1, t << 1, 1, 0x80];
+    let idr = [nal(32), nal(33), nal(34), nal(19)].concat();
+    l.send(&[&idr, &nal(1)]);
+    let t = Instant::now();
+    while l.script.pictures.lock().unwrap().last() != Some(&2) {
+        assert!(t.elapsed() < SOON, "no HEVC picture");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

@@ -5,7 +5,9 @@ use std::time::Duration;
 use opendisplay_proto::control::{
     ControlMessage, CursorImg, Hello, Ping, StreamConfig, UpdateRequired, Welcome,
 };
-use opendisplay_proto::video::{ParameterSetChange, ParameterSetTracker, SpsInfo, VideoFrame};
+use opendisplay_proto::video::{
+    Codec, ParameterSetChange, ParameterSetTracker, SpsInfo, VideoFrame,
+};
 use opendisplay_proto::{Channel, Deframer, classify, encode_frame, version};
 
 use crate::clock::ClockSync;
@@ -67,6 +69,8 @@ pub enum ReceiverEvent<'a> {
 /// Decoded-frame hand-off to the host's decoder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoOut {
+    /// From the last `streamConfig`; H.264 without one (§6.4).
+    pub codec: Codec,
     /// One access unit, telemetry prefix removed, 4-byte start codes.
     pub annexb: Vec<u8>,
     pub is_idr: bool,
@@ -123,6 +127,7 @@ pub struct ReceiverSession {
     cfg: ReceiverConfig,
     connected: bool,
     deframer: Deframer,
+    codec: Codec,
     params: ParameterSetTracker,
     clock: ClockSync,
     cursor_seq: CursorSeqTracker,
@@ -144,6 +149,7 @@ impl ReceiverSession {
             cfg,
             connected: false,
             deframer: Deframer::for_receiver(),
+            codec: Codec::default(),
             params: ParameterSetTracker::default(),
             clock: ClockSync::default(),
             cursor_seq: CursorSeqTracker::default(),
@@ -234,6 +240,7 @@ impl ReceiverSession {
     fn on_connected(&mut self, now: Now, out: &mut Vec<ReceiverAction>) {
         self.connected = true;
         self.deframer.reset();
+        self.codec = Codec::default();
         self.params.reset();
         self.clock.reset();
         self.cursor_seq.reset();
@@ -310,7 +317,17 @@ impl ReceiverSession {
                 }
             }
             ControlMessage::CursorImg(i) => out.push(ReceiverAction::CursorImage(i)),
-            ControlMessage::StreamConfig(s) => out.push(ReceiverAction::StreamConfig(s)),
+            ControlMessage::StreamConfig(s) => {
+                // One this build does not know is the host's to refuse.
+                let codec = Codec::from_token(&s.codec).unwrap_or(self.codec);
+                out.push(ReceiverAction::StreamConfig(s));
+                if codec != self.codec {
+                    self.codec = codec;
+                    self.params.reset();
+                    self.waiting_for_idr = true;
+                    out.push(ReceiverAction::ResetDecoder);
+                }
+            }
             ControlMessage::Ping(p) => out.push(ReceiverAction::SenderHealth(p)),
             ControlMessage::Unknown { kind, .. } => {
                 self.counters.control_ignored += 1;
@@ -325,7 +342,7 @@ impl ReceiverSession {
     }
 
     fn on_video(&mut self, now: Now, payload: &[u8], out: &mut Vec<ReceiverAction>) {
-        let frame = match VideoFrame::parse(payload) {
+        let frame = match VideoFrame::parse_as(self.codec, payload) {
             Ok(f) => f,
             Err(e) => {
                 self.warn_once(format!("undecodable video frame: {e}"), out);
@@ -359,6 +376,7 @@ impl ReceiverSession {
             None => None,
         };
         out.push(ReceiverAction::Video(VideoOut {
+            codec: frame.codec,
             annexb: frame.annexb.to_vec(),
             is_idr: frame.is_idr,
             sps,
