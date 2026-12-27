@@ -81,7 +81,7 @@ jobs:
   test:
     needs: look
     if: needs.look.outputs.clean == 'true'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     permissions:
       contents: read
