@@ -82,6 +82,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private var virtualDisplay: VirtualDisplay?
     private let queue = DispatchQueue(label: "sender.video")
+    // The network connection's callbacks. Keyboard and mouse are injected right
+    // here (`directInput`); everything else moves on to `queue`.
+    private let connectionQueue = DispatchQueue(label: "sender.connection", qos: .userInteractive)
 
     // The dial target. Written on `queue` only (after init): the controller
     // can migrate a live session between transports via switchTransport.
@@ -194,7 +197,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastHello: PhoneInfo?
     private var helloContinuation: CheckedContinuation<PhoneInfo, Error>?
     private var inputInjector: InputInjector?
-    private let hardwareInputInjector = HardwareInputInjector(displayID: 0)
+    private let hardwareInputInjector: HardwareInputInjector
+    private let directInput: DirectInput
 
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
@@ -428,6 +432,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
          identityOffset: UInt32 = 0, awaitingWake: Bool = false,
          followsLinkSpeed: Bool = false, highFrameRate: Bool = false,
          streamsSound: Bool = false) {
+        let injector = HardwareInputInjector(displayID: 0)
+        hardwareInputInjector = injector
+        directInput = DirectInput(injector)
         self.highFrameRate = highFrameRate
         self.audio = streamsSound ? AudioSender() : nil
         self.followsLinkSpeed = followsLinkSpeed
@@ -1487,6 +1494,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         stopped = true
         portal.stop()
+        directInput.close()
         hardwareInputInjector.setDisplayID(0)
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
@@ -1790,7 +1798,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Bookkeeping shared by both transports once a connection is live.
     private func becomeReady(_ conn: NWConnection) {
-        hardwareInputInjector.releaseAll()
+        directInput.close()   // until this connection's hello
         Log.info("connection ready to \(endpointName)")
         connectionGeneration &+= 1
         let readyGeneration = connectionGeneration
@@ -1842,9 +1850,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // docked Mac losing its Ethernet (undock) should fall back to WiFi,
         // not end the session.
         conn.viabilityUpdateHandler = { [weak self] viable in
-            guard let self, self.connection === conn, !viable,
-                  self.currentPathDirectLink else { return }
-            self.linkDied("path no longer viable")
+            guard !viable else { return }
+            self?.queue.async {
+                guard let self, self.connection === conn, self.currentPathDirectLink else { return }
+                self.linkDied("path no longer viable")
+            }
         }
         receiveControl(on: conn)
         refreshDirectLinkClassification(for: conn)
@@ -2117,8 +2127,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             Log.info("dial timed out in \(conn.state) — redialing")
             self.scheduleReconnect()
         }
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        let stateChanged: (NWConnection.State) -> Void = { [weak self] state in
+            // One that was replaced while its news waited for `queue` is over.
+            guard let self, self.connection === conn else { return }
             switch state {
             case .ready:
                 self.becomeReady(conn)
@@ -2151,7 +2162,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 break
             }
         }
-        conn.start(queue: queue)
+        conn.stateUpdateHandler = { [weak self] state in
+            self?.queue.async { stateChanged(state) }
+        }
+        conn.start(queue: connectionQueue)
     }
 
     /// Dial over the cable: macOS's built-in usbmuxd for iPhones and iPads,
@@ -2252,7 +2266,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func scheduleReconnect() {
         guard !stopped else { return }
-        hardwareInputInjector.releaseAll()
+        directInput.close()
         if everConnected {
             if let since = disconnectedSince {
                 if Date().timeIntervalSince(since) > disconnectGraceSeconds {
@@ -2664,6 +2678,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: - Control messages (phone -> Mac)
 
+    /// Runs on the connection's queue. Input is injected at once, the rest is
+    /// handled on `queue` in the order it came.
     private func receiveControl(on conn: NWConnection, inbox: ControlInbox = ControlInbox()) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { [weak self] data, _, isComplete, error in
             guard let self else { return }
@@ -2673,7 +2689,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     Log.info("control stream out of step, not reading on")
                     return
                 }
-                for message in ControlInbox.withoutPassedMoves(messages) { self.handleControl(message) }
+                let others = ControlInbox.withoutPassedMoves(messages)
+                    .filter { !self.directInput.take($0, from: conn) }
+                self.queue.async {
+                    self.lastReceived = Date()
+                    for message in others { self.handleControl(message) }
+                }
             }
             if error == nil, !isComplete {
                 self.receiveControl(on: conn, inbox: inbox)
@@ -2685,10 +2706,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // linkDied so a cable session ends instead of silently waiting
             // for the watchdog to redial. Skip ECANCELED: that is our own
             // cancel (stop, migrate, redial), not the link dying.
-            var isOwnCancel = false
-            if case .posix(let code)? = error, code == .ECANCELED { isOwnCancel = true }
-            if self.connection === conn, !isOwnCancel {
-                self.linkDied("receive failed: \(why)")
+            if case .posix(let code)? = error, code == .ECANCELED { return }
+            self.queue.async {
+                if self.connection === conn { self.linkDied("receive failed: \(why)") }
             }
         }
     }
@@ -2744,7 +2764,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 helloSeenOnConnection = true
                 // A fresh dial classifies before the hello names the device —
                 // now that it has, decide again (see the comment on the func).
-                if let conn = connection { refreshDirectLinkClassification(for: conn) }
+                if let conn = connection {
+                    refreshDirectLinkClassification(for: conn)
+                    directInput.open(for: conn, version: info.protocolVersion)
+                }
                 Task { @MainActor in self.onHello?(info) }
                 if let port = info.cursorPort {
                     openCursorChannel(port: port)
@@ -2790,33 +2813,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if let point = PortalWire.decodeEnter(obj) { portal.enter(at: point) }
         case WireMessage.portalAlive:
             portal.alive()
-        case WireMessage.hardwareKey:
-            guard !stopped, stream != nil,
-                  (lastHello?.protocolVersion ?? 1) >= WireProtocol.hardwareInputWireVersion,
-                  let input = HardwareInput.decode(HardwareInput.Key.self, from: payload) else { return }
-            hardwareInputInjector.key(input)
-        case WireMessage.hardwarePointer:
-            guard !stopped, stream != nil,
-                  (lastHello?.protocolVersion ?? 1) >= WireProtocol.hardwareInputWireVersion,
-                  let input = HardwareInput.decode(HardwareInput.Pointer.self, from: payload) else { return }
-            hardwareInputInjector.pointer(input)
-        case WireMessage.relativePointer:
-            guard !stopped, stream != nil,
-                  (lastHello?.protocolVersion ?? 1) >= WireProtocol.relativePointerWireVersion,
-                  let input = HardwareInput.decode(HardwareInput.RelativePointer.self, from: payload) else { return }
-            hardwareInputInjector.relativePointer(input)
-        case WireMessage.preciseScroll:
-            guard !stopped, stream != nil,
-                  (lastHello?.protocolVersion ?? 1) >= WireProtocol.preciseScrollWireVersion,
-                  let input = HardwareInput.decode(HardwareInput.PreciseScroll.self, from: payload) else { return }
-            hardwareInputInjector.preciseScroll(input)
-        case WireMessage.hardwareScroll:
-            guard !stopped, stream != nil,
-                  (lastHello?.protocolVersion ?? 1) >= WireProtocol.hardwareInputWireVersion,
-                  let input = HardwareInput.decode(HardwareInput.Scroll.self, from: payload) else { return }
-            hardwareInputInjector.scroll(input)
-        case WireMessage.hardwareReset:
-            hardwareInputInjector.releaseAll()
         case "touch":
             if let phase = obj["phase"] as? String,
                let x = obj["x"] as? Double,
@@ -3395,22 +3391,24 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         frame.append(payload)
         pendingSends += 1
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
-            self.pendingSends -= 1
-            if let error {
-                Log.info("send error: \(error)")
-                return
-            }
-            self.framesSent += 1
-            self.bytesSent += frame.count
-            // Report stats roughly once a second.
-            let elapsed = Date().timeIntervalSince(self.statsWindowStart)
-            if elapsed >= 1.0 {
-                let mbps = Double(self.bytesSent) * 8 / elapsed / 1_000_000
-                let frames = self.framesSent
-                self.bytesSent = 0
-                self.statsWindowStart = Date()
-                Task { @MainActor in self.onStats?(frames, mbps) }
+            self?.queue.async {
+                guard let self else { return }
+                self.pendingSends -= 1
+                if let error {
+                    Log.info("send error: \(error)")
+                    return
+                }
+                self.framesSent += 1
+                self.bytesSent += frame.count
+                // Report stats roughly once a second.
+                let elapsed = Date().timeIntervalSince(self.statsWindowStart)
+                if elapsed >= 1.0 {
+                    let mbps = Double(self.bytesSent) * 8 / elapsed / 1_000_000
+                    let frames = self.framesSent
+                    self.bytesSent = 0
+                    self.statsWindowStart = Date()
+                    Task { @MainActor in self.onStats?(frames, mbps) }
+                }
             }
         })
     }

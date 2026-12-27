@@ -166,6 +166,7 @@ targets:
       - Mac/Tailnet.swift
       - Mac/LinkRate.swift
       - Mac/ControlInbox.swift
+      - Mac/DirectInput.swift
       - Mac/AudioEncoder.swift
       - Mac/AudioSender.swift
       - Shared/AudioPacket.swift

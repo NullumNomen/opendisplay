@@ -3,9 +3,8 @@ import Foundation
 /// Takes the receiver's control messages out of the byte stream: a 4-byte
 /// big-endian length, then that many bytes of JSON.
 ///
-/// The connection shares its queue with capture and encoding, so every read
-/// waits for a turn there, up to a whole frame's encoding. One message per read
-/// cannot keep up with a mouse; this takes everything that has arrived at once.
+/// Takes everything that has arrived at once: a mouse sends hundreds of messages
+/// a second, and one read for each falls behind as soon as the reads wait.
 struct ControlInbox {
     /// A length of zero or from here on means the stream is out of step.
     static let limit = 1 << 20
