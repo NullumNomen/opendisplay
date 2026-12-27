@@ -27,17 +27,29 @@ env:
   # The Xcode the builds in daily use were made with. A newer SDK changes how
   # the iPad app fills the screen (UIRequiresFullScreen), so move on purpose.
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+  # From its release: on an Intel runner Homebrew takes ten minutes.
+  XCODEGEN: |
+    set -euo pipefail
+    cd "$RUNNER_TEMP"
+    curl -fsSLO https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+    echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c
+    unzip -q xcodegen.zip
+    cd "$GITHUB_WORKSPACE"
+    "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
+# The Intel runners build for Apple silicon. The Apple silicon ones are often
+# full, and GitHub drops a job that has waited 15 minutes for one.
 jobs:
   mac:
     if: github.repository != 'peetzweg/opendisplay'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: brew install xcodegen && xcodegen generate
+      - name: Generate the project
+        run: eval "$XCODEGEN"
       - name: Version
         run: |
           echo "VERSION=$(jq -r '."."' .release-please-manifest.json)" >> "$GITHUB_ENV"
@@ -46,7 +58,7 @@ jobs:
         run: |
           xcodebuild build -project OpenSidecar.xcodeproj -scheme OpenSidecarMac \
             -configuration Debug -derivedDataPath build/mac \
-            -destination 'platform=macOS,arch=arm64' \
+            -destination 'generic/platform=macOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
       # macOS ties Screen Recording and Accessibility to the signature. An ad
@@ -61,11 +73,11 @@ jobs:
           codesign --verify --deep --strict "$app"
           mkdir dist
           ditto -c -k --keepParent "$app" "dist/OpenDisplay-Mac-$SHORT.zip"
-      # After the zip: a test run puts its bundle into the app.
+      # The tests need a build this runner can start.
       - name: Test
         run: |
           xcodebuild test -project OpenSidecar.xcodeproj -scheme OpenSidecarMac \
-            -derivedDataPath build/mac -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/test -destination 'platform=macOS,arch=x86_64' \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
       - uses: actions/upload-artifact@v7
         with:
@@ -75,13 +87,14 @@ jobs:
 
   ipad:
     if: github.repository != 'peetzweg/opendisplay'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: brew install xcodegen && xcodegen generate
+      - name: Generate the project
+        run: eval "$XCODEGEN"
       - name: Build
         run: |
           xcodebuild build -project OpenSidecar.xcodeproj -scheme OpenSidecariOS \
