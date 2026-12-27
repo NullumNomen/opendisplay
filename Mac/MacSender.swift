@@ -2664,30 +2664,31 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: - Control messages (phone -> Mac)
 
-    private func receiveControl(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, error in
-            guard let self, error == nil, let data, data.count == 4 else {
-                if let error {
-                    Log.info("control receive ended: \(error)")
-                    // A receive error on the live connection is fatal to it.
-                    // Route through linkDied so a cable session ends instead
-                    // of silently waiting for the watchdog to redial. Skip
-                    // ECANCELED: that is our own cancel (stop, migrate,
-                    // redial), not the link dying.
-                    var isOwnCancel = false
-                    if case .posix(let code) = error, code == .ECANCELED { isOwnCancel = true }
-                    if let self, self.connection === conn, !isOwnCancel {
-                        self.linkDied("receive failed: \(error)")
-                    }
+    private func receiveControl(on conn: NWConnection, inbox: ControlInbox = ControlInbox()) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var inbox = inbox
+            if let data, !data.isEmpty {
+                guard let messages = inbox.take(data) else {
+                    Log.info("control stream out of step, not reading on")
+                    return
                 }
+                for message in ControlInbox.withoutPassedMoves(messages) { self.handleControl(message) }
+            }
+            if error == nil, !isComplete {
+                self.receiveControl(on: conn, inbox: inbox)
                 return
             }
-            let len = Int(UInt32(bigEndian: data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }))
-            guard len > 0, len < 1 << 20 else { return }
-            conn.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, _, error in
-                guard let self, error == nil, let payload, payload.count == len else { return }
-                self.handleControl(payload)
-                self.receiveControl(on: conn)
+            let why = error.map { "\($0)" } ?? "closed by the receiver"
+            Log.info("control receive ended: \(why)")
+            // The end of the live connection is fatal to it. Route through
+            // linkDied so a cable session ends instead of silently waiting
+            // for the watchdog to redial. Skip ECANCELED: that is our own
+            // cancel (stop, migrate, redial), not the link dying.
+            var isOwnCancel = false
+            if case .posix(let code)? = error, code == .ECANCELED { isOwnCancel = true }
+            if self.connection === conn, !isOwnCancel {
+                self.linkDied("receive failed: \(why)")
             }
         }
     }
