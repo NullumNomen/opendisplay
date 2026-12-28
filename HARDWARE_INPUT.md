@@ -104,6 +104,10 @@ This is a scoped contribution toward #269, not full product localization.
 
 An opt-in setting swaps left/right Command and Option usages and modifier snapshots consistently across keyboard, pointer, drag and scroll events. It defaults off; switching it releases old held state first. While on, use Option-Tab / Option-Space for Mac app switching / search and Option-C/V for Mac copy/paste. Original Command-Tab / Command-Space remain iPadOS shortcuts. This is an alternative mapping, not a system keyboard grab.
 
+## Apple Pencil as a mouse
+
+On by default (Settings, Apple Pencil; iPad only). Hover moves the pointer, a tap clicks, a second tap double-clicks, holding still for 0.5 s right-clicks. Moving more than 6 points starts a stroke at the place the tip landed, with every sample and its pressure. Hover and clicks use `hardwarePointer`, strokes stay `pencil`, so the sender needs no change. A press is withheld until it is decided; switched off, every contact is a stroke from its first sample, as before. Hover needs iPadOS 16.4 and an iPad and Pencil that support it.
+
 ## Foreground and reconnect readiness
 
 The UIKit view directly observes connection, negotiated protocol and video readiness, including a welcome that arrives after view construction. Scene changes preserve the receiver's root identity. Activation/key-window transitions retry focus and pointer lock briefly; mouse rebinding happens at the first eligible attempt. Background/modal/key-window guards prevent focus stealing and stale attempts are cancelled on input release.

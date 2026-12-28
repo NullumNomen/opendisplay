@@ -159,6 +159,7 @@ targets:
       - Shared/HardwareInput.swift
       - Shared/HardwareKeyboardMapping.swift
       - Shared/TrackpadTuning.swift
+      - Shared/PencilPress.swift
       - Shared/InputStrings.xcstrings
       - Mac/DisplayArrangement.swift
       - Mac/OriginRestore.swift

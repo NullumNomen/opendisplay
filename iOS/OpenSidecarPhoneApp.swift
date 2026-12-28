@@ -411,6 +411,7 @@ struct OnboardingView: View {
 
 struct SettingsView: View {
     @AppStorage("hardwareInputEnabled") private var hardwareInputEnabled = true
+    @AppStorage(PencilPointerSetting.key) private var pencilWorksAsMouse = true
     @ObservedObject var receiver: StreamReceiver
     @Environment(\.dismiss) private var dismiss
     @AppStorage("showAnalytics") private var showAnalytics = false
@@ -474,6 +475,16 @@ struct SettingsView: View {
                     Text(receiver.macSupportsHardwareInput
                          ? String(localized: "Input goes to your Mac only while this app is streaming in the foreground. Use the keyboard layout and input method selected on your Mac. Some iPadOS system shortcuts stay on the iPad.", table: "InputStrings")
                          : String(localized: "Keyboard and trackpad forwarding needs an updated Mac app. Touch input remains available with older Mac apps.", table: "InputStrings"))
+                }
+
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Section {
+                        Toggle(String(localized: "Use Apple Pencil as a mouse", table: "InputStrings"), isOn: $pencilWorksAsMouse)
+                    } header: {
+                        Text(verbatim: "Apple Pencil")
+                    } footer: {
+                        Text(String(localized: "Hover to move the pointer, tap to click, hold still for half a second to right-click, move to drag or draw. Hover needs an iPad and a Pencil that support it. For drawing, turn this off: strokes then start at once and resting the tip never right-clicks.", table: "InputStrings"))
+                    }
                 }
 
                 Section {
@@ -940,6 +951,13 @@ struct VideoLayerView: UIViewRepresentable {
         view.inputEngine.onProximity = { [weak receiver] entering, x, y in
             receiver?.sendProximity(entering: entering, x: x, y: y)
         }
+        view.inputEngine.worksAsMouse = { [weak receiver] in
+            receiver?.macSupportsHardwareInput == true && PencilPointerSetting.isOn
+        }
+        view.inputEngine.onPointer = { [weak receiver] phase, x, y, button, clicks in
+            receiver?.sendHardwarePointer(.init(phase: phase, x: x, y: y,
+                                                button: button, clicks: clicks, mod: 0))
+        }
         view.inputEngine.install(on: view)
 
         let pan = UIPanGestureRecognizer(target: view, action: #selector(VideoView.didTwoFingerPan(_:)))
@@ -1380,8 +1398,18 @@ struct VideoLayerView: UIViewRepresentable {
 
 // MARK: - Apple Pencil capture
 
+/// Whether the pencil works like a mouse (Settings), on unless switched off.
+enum PencilPointerSetting {
+    static let key = "pencilWorksAsMouse"
+    static var isOn: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+}
+
 /// Captures Apple Pencil hover and stroke on a host view.
 /// Finger touches stay on VideoView's existing `touch` wire path.
+///
+/// Working as a mouse, hover and clicks go out as pointer input, which the Mac
+/// takes without waiting for its encoder; strokes stay pencil input, so drawing
+/// keeps its pressure and tilt.
 ///
 /// TODO: Capture Apple Pencil Pro barrel roll (UIKit rollAngle, iOS 17.5+) once
 /// hardware is available for testing.
@@ -1389,6 +1417,9 @@ final class InputCaptureEngine: NSObject {
     var onPencil: ((_ phase: String, _ x: Double, _ y: Double,
                     _ pressure: Double, _ azimuth: Double, _ altitude: Double) -> Void)?
     var onProximity: ((_ entering: Bool, _ x: Double, _ y: Double) -> Void)?
+    var onPointer: ((_ phase: HardwareInput.Pointer.Phase, _ x: Double, _ y: Double,
+                     _ button: Int, _ clicks: Int) -> Void)?
+    var worksAsMouse: () -> Bool = { false }
 
     /// True while at least one pen contact is on the glass (palm rejection).
     var hasActivePen: Bool { !activePens.isEmpty }
@@ -1399,6 +1430,9 @@ final class InputCaptureEngine: NSObject {
     private weak var hostView: UIView?
     private var activePens: Set<UInt64> = []
     private var proximityActive = false
+    /// The contact in progress, if it began while the pencil worked as a mouse.
+    private var press: PencilPress?
+    private var holdTimer: DispatchWorkItem?
 
     func install(on view: UIView) {
         hostView = view
@@ -1418,6 +1452,10 @@ final class InputCaptureEngine: NSObject {
         guard #available(iOS 16.4, *) else { return }
         guard activePens.isEmpty, let view = hostView else { return }
         guard let n = normalize?(gr.location(in: view)) else { return }
+        if worksAsMouse(), !proximityActive {
+            if gr.state == .began || gr.state == .changed { onPointer?(.moved, n.x, n.y, 1, 1) }
+            return
+        }
         switch gr.state {
         case .began:
             openProximity(x: n.x, y: n.y)
@@ -1437,7 +1475,77 @@ final class InputCaptureEngine: NSObject {
     func handle(_ touches: Set<UITouch>, event: UIEvent?, ended: Bool) {
         guard hostView != nil else { return }
         for touch in touches where touch.type == .pencil {
-            emitPen(touch, event: event, ended: ended)
+            let id = Self.id(touch)
+            if press != nil || (!ended && !activePens.contains(id) && worksAsMouse()) {
+                handleAsMouse(touch, id: id, event: event, ended: ended)
+            } else {
+                emitPen(touch, event: event, ended: ended)
+            }
+        }
+    }
+
+    private static func id(_ touch: UITouch) -> UInt64 {
+        UInt64(bitPattern: Int64(ObjectIdentifier(touch).hashValue))
+    }
+
+    private func handleAsMouse(_ touch: UITouch, id: UInt64, event: UIEvent?, ended: Bool) {
+        if ended {
+            holdTimer?.cancel()
+            holdTimer = nil
+            if let last = sample(touch) {
+                let outputs = touch.phase == .cancelled ? press?.cancelled(last) : press?.ended(last)
+                emit(outputs ?? [], clicks: min(max(touch.tapCount, 1), 3))
+            }
+            press = nil
+            activePens.remove(id)
+            return
+        }
+        if press != nil {
+            let samples = (event?.samples(for: touch) ?? [touch]).compactMap { sample($0) }
+            emit(press?.moved(samples) ?? [])
+            return
+        }
+        guard let first = sample(touch) else { return }
+        activePens.insert(id)
+        press = PencilPress(first)
+        // Without hover the pointer is still where it was left.
+        emit([.point(first)])
+        let work = DispatchWorkItem { [weak self] in self?.emit(self?.press?.held() ?? []) }
+        holdTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + PencilPress.holdDelay, execute: work)
+    }
+
+    private func sample(_ touch: UITouch) -> PencilPress.Sample? {
+        guard let view = hostView else { return nil }
+        let location = touch.location(in: view)
+        guard let n = normalize?(location) else { return nil }
+        return .init(location: location, x: n.x, y: n.y, pressure: min(Double(touch.force), 1.0),
+                     azimuth: Double(touch.azimuthAngle(in: view)), altitude: Double(touch.altitudeAngle))
+    }
+
+    private func emit(_ outputs: [PencilPress.Output], clicks: Int = 1) {
+        for output in outputs {
+            switch output {
+            case .point(let s):
+                onPointer?(.moved, s.x, s.y, 1, 1)
+            case .click(let s):
+                onPointer?(.began, s.x, s.y, 1, clicks)
+                onPointer?(.ended, s.x, s.y, 1, clicks)
+            case .secondaryClick(let s):
+                onPointer?(.began, s.x, s.y, 2, 1)
+                onPointer?(.ended, s.x, s.y, 2, 1)
+            case .down(let s):
+                openProximity(x: s.x, y: s.y)
+                emitPencil("down", x: s.x, y: s.y, pressure: s.pressure,
+                           azimuth: s.azimuth, altitude: s.altitude)
+            case .drag(let s):
+                emitPencil("move", x: s.x, y: s.y, pressure: s.pressure,
+                           azimuth: s.azimuth, altitude: s.altitude)
+            case .up(let s):
+                emitPencil("up", x: s.x, y: s.y, pressure: 0,
+                           azimuth: s.azimuth, altitude: s.altitude)
+                closeProximity(x: s.x, y: s.y)
+            }
         }
     }
 
@@ -1455,7 +1563,7 @@ final class InputCaptureEngine: NSObject {
 
     private func emitPen(_ touch: UITouch, event: UIEvent?, ended: Bool) {
         guard let view = hostView else { return }
-        let id = UInt64(bitPattern: Int64(ObjectIdentifier(touch).hashValue))
+        let id = Self.id(touch)
         let loc = touch.location(in: view)
         guard let n = normalize?(loc) else { return }
         let (nx, ny) = (n.x, n.y)
