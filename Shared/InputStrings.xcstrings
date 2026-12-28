@@ -199,38 +199,128 @@
         }
       }
     },
-    "Use Apple Pencil as a mouse": {
-      "comment": "iPad receiver toggle: Apple Pencil moves and clicks the pointer.",
+    "Sliding the Pencil": {
+      "comment": "Settings picker: what moving Apple Pencil on the glass does.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use Apple Pencil as a mouse"
+            "value": "Sliding the Pencil"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "把 Apple Pencil 当鼠标用"
+            "value": "Pencil 滑动时"
           }
         }
       }
     },
-    "Hover to move the pointer, tap to click, hold still for half a second to right-click, move to drag or draw. Hover needs an iPad and a Pencil that support it. For drawing, turn this off: strokes then start at once and resting the tip never right-clicks.": {
-      "comment": "Explains the Apple Pencil toggle.",
+    "Move the pointer": {
+      "comment": "Apple Pencil mode.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hover to move the pointer, tap to click, hold still for half a second to right-click, move to drag or draw. Hover needs an iPad and a Pencil that support it. For drawing, turn this off: strokes then start at once and resting the tip never right-clicks."
+            "value": "Move the pointer"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "悬停移动指针，轻点是左键，按住不动半秒是右键，移动则是拖动或绘画。悬停需要 iPad 和 Pencil 都支持。画画时建议关闭：笔画会立即开始，笔尖停住也不会触发右键。"
+            "value": "移动指针"
+          }
+        }
+      }
+    },
+    "Drag": {
+      "comment": "Apple Pencil mode.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖动"
+          }
+        }
+      }
+    },
+    "Draw": {
+      "comment": "Apple Pencil mode for drawing apps.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draw"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手写笔"
+          }
+        }
+      }
+    },
+    "Slide to move the pointer without pressing. Tap to click, hold still for half a second to right-click. To drag, tap and then press again at once and slide.": {
+      "comment": "Explains an Apple Pencil mode.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slide to move the pointer without pressing. Tap to click, hold still for half a second to right-click. To drag, tap and then press again at once and slide."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑动只移动指针，不按下按键。轻点是左键，按住不动半秒是右键。要拖动时，先点一下，再马上按住滑动。"
+          }
+        }
+      }
+    },
+    "Slide to drag or draw, with pressure. Tap to click, hold still for half a second to right-click. On an iPad with Pencil hover, hovering moves the pointer.": {
+      "comment": "Explains an Apple Pencil mode.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slide to drag or draw, with pressure. Tap to click, hold still for half a second to right-click. On an iPad with Pencil hover, hovering moves the pointer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑动是拖动或绘画，保留压感。轻点是左键，按住不动半秒是右键。支持悬停的 iPad 可以悬停移动指针。"
+          }
+        }
+      }
+    },
+    "For drawing apps: strokes start at once, with pressure, and holding still never right-clicks.": {
+      "comment": "Explains an Apple Pencil mode.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For drawing apps: strokes start at once, with pressure, and holding still never right-clicks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适合绘画应用：笔画立即开始，保留压感，停住不动也不会触发右键。"
           }
         }
       }

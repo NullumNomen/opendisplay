@@ -106,7 +106,13 @@ An opt-in setting swaps left/right Command and Option usages and modifier snapsh
 
 ## Apple Pencil as a mouse
 
-On by default (Settings, Apple Pencil; iPad only). Hover moves the pointer, a tap clicks, a second tap double-clicks, holding still for 0.5 s right-clicks. Moving more than 6 points starts a stroke at the place the tip landed, with every sample and its pressure. Hover and clicks use `hardwarePointer`, strokes stay `pencil`, so the sender needs no change. A press is withheld until it is decided; switched off, every contact is a stroke from its first sample, as before. Hover needs iPadOS 16.4 and an iPad and Pencil that support it.
+Settings, Apple Pencil (iPad only) says what sliding the tip on the glass does. A tap clicks, further taps double- and triple-click.
+
+- **Move the pointer** (default): sliding moves the pointer with no button pressed, which stands in for hover on an iPad without it. Holding still for 0.5 s right-clicks. A press within 0.35 s and 20 points of a tap drags.
+- **Drag**: moving more than 6 points starts a stroke at the place the tip landed, with every sample and its pressure. Holding still for 0.5 s right-clicks.
+- **Draw**: every contact is a stroke from its first sample, as before.
+
+In the first two, hover also moves the pointer (iPadOS 16.4, an M2 or newer iPad and a Pencil that supports it), and a press is withheld until it is decided. Everything but the strokes of Drag and Draw is sent as `hardwarePointer`, so the sender needs no change.
 
 ## Foreground and reconnect readiness
 
