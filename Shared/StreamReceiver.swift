@@ -163,6 +163,12 @@ final class StreamReceiver: ObservableObject {
     // for 5s the connection is half-open (Mac killed, tunnel died) — drop it
     // so the listener can accept a fresh one.
     private var lastDataReceived = Date()
+    /// When the current connection came up, while the sender still has to show
+    /// it is there now; nil once it has. While iOS suspends the app the kernel
+    /// keeps accepting the Mac's redials and stores the video they carry, so a
+    /// connection handed over on return can hold a desktop from hours ago.
+    /// `connected` (and with it the picture) waits for a pong to our own ping.
+    private var awaitingProofSinceMs: Double?
     private var port: UInt16 = 9000
     // Liveness monitors: cancel-and-replace timers (not self-rescheduling
     // asyncAfter chains) so stop() can actually silence them — see #75.
@@ -312,6 +318,9 @@ final class StreamReceiver: ObservableObject {
     /// iOS refuses the standard type, whatever the host.
     private var advertisesAsHosted = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
 
+    /// Off in tests, which connect by port and must not show up on the network.
+    var isAdvertised = true
+
     private var advertisedService: NWListener.Service {
         var txt = NWTXTRecord()
         if advertisesAsHosted { txt[ServiceType.marker] = "1" }
@@ -459,6 +468,18 @@ final class StreamReceiver: ObservableObject {
             Log.info(paused ? "rendering paused (backgrounded)" : "rendering resumed")
             self.audio.setPaused(paused)
             if !paused {
+                // Silent for longer than the watchdog allows: we were
+                // suspended, and the sender gave this connection up too. End
+                // it here, before its last image is seen again.
+                if let conn = self.connection,
+                   Date().timeIntervalSince(self.lastDataReceived) > 5 {
+                    Log.info("returned after a suspension — dropping the old connection")
+                    conn.cancel()
+                    self.connection = nil
+                    self.setConnected(false)
+                    self.displayLayer.flushAndRemoveImage()
+                    return
+                }
                 self.displayLayer.flush()
                 if self.connection?.state == .ready {
                     self.sendControl(["type": "kf"])
@@ -649,7 +670,7 @@ final class StreamReceiver: ObservableObject {
         }
         // Advertise on the local network so the Mac can discover us for WiFi
         // mode (USB/usbmux connects straight to the port and ignores this).
-        listener?.service = advertisedService
+        if isAdvertised { listener?.service = advertisedService }
         listener?.newConnectionHandler = { [weak self] conn in
             guard let self else { return }
             Log.info("new connection from \(String(describing: conn.endpoint))")
@@ -776,6 +797,11 @@ final class StreamReceiver: ObservableObject {
         // sender to open its own flow after hello.
         cursorConnection?.cancel()
         cursorConnection = nil
+        // A session that went quiet, or one replaced off-screen, must not lend
+        // its "connected" to a newcomer that has proved nothing yet.
+        if renderingPaused || Date().timeIntervalSince(lastDataReceived) > 5 {
+            setConnected(false)
+        }
         resetStreamState()
         if case .hostPort(let host, _) = conn.endpoint {
             audio.beginSession(with: host)
@@ -804,9 +830,12 @@ final class StreamReceiver: ObservableObject {
             if self.transport != "USB", let path = conn.currentPath {
                 self.transport = path.usesInterfaceType(.wifi) ? "WiFi" : "Cable"
             }
-            self.setConnected(true)
+            let startedMs = self.nowMs
+            self.awaitingProofSinceMs = startedMs
             self.sendHello(on: conn)
             self.sendPortalOffer(on: conn)
+            self.sendControl(["type": "ping", "t": startedMs], on: conn)
+            self.checkStillTalking(conn, startedMs: startedMs)
         }
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, conn === self.connection else { return }   // replaced: stay quiet
@@ -827,6 +856,29 @@ final class StreamReceiver: ObservableObject {
             drainFrames()
         }
         receive(on: conn)
+    }
+
+    /// Fallback for a sender that does not answer pings: stored bytes all
+    /// arrive at once, so data that still comes in later is live too. A
+    /// connection that stays silent is left to the watchdog.
+    private func checkStillTalking(_ conn: NWConnection, startedMs: Double) {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak conn] in
+            guard let self, let conn, conn === self.connection, conn.state == .ready,
+                  self.awaitingProofSinceMs == startedMs else { return }
+            if self.lastDataReceived.timeIntervalSince1970 * 1000 > startedMs + 500 {
+                self.confirmLive("no pong, but data keeps coming")
+            } else {
+                self.checkStillTalking(conn, startedMs: startedMs)
+            }
+        }
+    }
+
+    /// The sender is there now: let the picture through.
+    private func confirmLive(_ reason: String) {
+        guard awaitingProofSinceMs != nil else { return }
+        awaitingProofSinceMs = nil
+        Log.info("session is live (\(reason))")
+        setConnected(true)
     }
 
     private static func isFailed(_ state: NWConnection.State) -> Bool {
@@ -889,6 +941,7 @@ final class StreamReceiver: ObservableObject {
             guard let t1 = obj["t"] as? Double, let mt = obj["mt"] as? Double else { return }
             let t2 = nowMs
             let rtt = t2 - t1
+            if let since = awaitingProofSinceMs, t1 >= since { confirmLive("pong") }
             guard rtt >= 0, rtt < 2000 else { return }
             let offset = mt - (t1 + t2) / 2
             offsetSamples.append((rtt, offset))
@@ -1759,6 +1812,7 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func setConnected(_ value: Bool) {
+        if !value { awaitingProofSinceMs = nil }
         DispatchQueue.main.async {
             self.connected = value
             if !value {
