@@ -18,6 +18,10 @@ on:
         description: Release tag (vX.Y.Z) whose existing GitHub release receives the Windows assets; empty for a test build
         required: false
         type: string
+      x64_only:
+        description: Leave out the Arm64 builds
+        required: false
+        type: boolean
   # Anything that changes what goes into the zips: the apps, the shared
   # protocol crates they link, the lockfile, the static CRT setting, the
   # licence script and this file.
@@ -104,13 +108,11 @@ jobs:
         # Native runners, like Linux: each build runs its tests on its own
         # architecture, so the Arm64 apps are tested on Windows on Arm and
         # not only cross-compiled.
-        target:
-          - runner: windows-latest
-            arch: x86_64
-            machine: "8664"
-          - runner: windows-11-arm
-            arch: aarch64
-            machine: aa64
+        target: >-
+          ${{ fromJSON(inputs.x64_only
+          && '[{"runner": "windows-latest", "arch": "x86_64", "machine": "8664"}]'
+          || '[{"runner": "windows-latest", "arch": "x86_64", "machine": "8664"},
+               {"runner": "windows-11-arm", "arch": "aarch64", "machine": "aa64"}]') }}
     name: ${{ matrix.app.name }} (${{ matrix.target.arch }})
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 30

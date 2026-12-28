@@ -1,26 +1,24 @@
 name: Personal build
 
-# Only in this fork. Every push to develop builds the apps this fork's owner
-# uses, and keeps them as artifacts of the run: the Mac app, the iPad app as
-# an unsigned ipa, and the Windows apps. It publishes no release.
+# Only in this fork, and only when started by hand: GitHub pauses a fork that
+# uses Actions a lot. Builds the chosen app and keeps it as an artifact of the
+# run: the Mac app, the iPad app as an unsigned ipa, or the Windows apps
+# (x64). It publishes no release.
 on:
-  push:
-    branches: [develop]
-    paths-ignore:
-      - "**.md"
-      - "content/**"
-      - "public/**"
-      - "src/**"
-      - "Android/**"
-      - ".github/workflows/upstream-watch.yml"
   workflow_dispatch:
+    inputs:
+      app:
+        description: What to build
+        type: choice
+        options: [iPad, Mac, Windows, all]
+        default: iPad
 
 permissions:
   contents: read
 
-# Only the newest push matters.
+# A second run of the same app replaces the first.
 concurrency:
-  group: personal-build-${{ github.ref }}
+  group: personal-build-${{ github.ref }}-${{ inputs.app }}
   cancel-in-progress: true
 
 env:
@@ -41,7 +39,7 @@ env:
 # full, and GitHub drops a job that has waited 15 minutes for one.
 jobs:
   mac:
-    if: github.repository != 'peetzweg/opendisplay'
+    if: inputs.app == 'Mac' || inputs.app == 'all'
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
@@ -86,7 +84,7 @@ jobs:
           if-no-files-found: error
 
   ipad:
-    if: github.repository != 'peetzweg/opendisplay'
+    if: inputs.app == 'iPad' || inputs.app == 'all'
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -117,9 +115,11 @@ jobs:
 
   # Without a tag this is that workflow's test build: it touches no release.
   windows:
-    if: github.repository != 'peetzweg/opendisplay'
+    if: inputs.app == 'Windows' || inputs.app == 'all'
     # Its release job, skipped here, asks for this, and GitHub refuses the
     # whole run if the caller does not allow it.
     permissions:
       contents: write
     uses: ./.github/workflows/windows-release.yml
+    with:
+      x64_only: true
